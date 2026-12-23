@@ -23,7 +23,14 @@ pub enum AudioError {
     MissingChunk(&'static str),
     /// The `fmt ` chunk describes a sample layout that this crate does not decode.
     /// See the documentation of `wav::parse` for the exact list of the supported layouts.
-    UnsupportedSampleFormat { bits_per_sample: u16, channels: u16 },
+    UnsupportedSampleFormat {
+        /// The format tag of the samples: 1 is PCM, and 3 is floating-point.
+        /// When the `fmt ` chunk has the extension, this is the format tag that the extension gives.
+        /// The value 65534 (`0xFFFE`) means that the extension names a format that this crate does not know.
+        format: u16,
+        bits_per_sample: u16,
+        channels: u16,
+    },
     /// All the chunks of a WAV file are present and have a supported layout, but they say something that no audio can be made from.
     MalformedWav(&'static str),
     /// A page does not start with the `OggS` capture pattern.
@@ -55,11 +62,12 @@ impl fmt::Display for AudioError {
                 write!(f, "WAV file is missing required chunk '{tag}'")
             }
             AudioError::UnsupportedSampleFormat {
+                format,
                 bits_per_sample,
                 channels,
             } => write!(
                 f,
-                "unsupported WAV sample format: {bits_per_sample}-bit, {channels} channel(s) (only 16-bit mono/stereo PCM is supported)"
+                "unsupported WAV sample format: format tag {format}, {bits_per_sample}-bit, {channels} channel(s) (supported: PCM of 8, 16, 24 or 32 bits and 32-bit float, mono or stereo)"
             ),
             AudioError::MalformedWav(what) => write!(f, "malformed WAV file: {what}"),
             AudioError::NotOgg => write!(f, "not an Ogg file (missing 'OggS' capture pattern)"),

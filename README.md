@@ -16,7 +16,7 @@ The other systems that `cpal` reaches should work, but the crate was not tested 
 
 ## What it does
 
-- **Formats**: WAV (16-bit PCM, mono or stereo) and Ogg Vorbis (any number of channels, mixed down to stereo).
+- **Formats**: WAV (PCM of 8, 16, 24 or 32 bits and 32-bit float, mono or stereo) and Ogg Vorbis (any number of channels, mixed down to stereo).
   The crate has its own OGG demuxer and its own Vorbis decoder.
   On the reference files in `tests/fixtures`, the decoded output matches the output of `ffmpeg` and `libvorbis`, sample by sample.
 - **Clips and streams**: the engine keeps short sounds decoded in memory.
