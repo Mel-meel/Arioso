@@ -9,6 +9,7 @@ documentation = "https://docs.rs/arioso"
 readme = "README.md"
 keywords = ["audio", "gamedev", "mixer", "vorbis", "spatial"]
 categories = ["multimedia::audio", "game-development"]
+repository = "https://github.com/Mel-meel/Arioso"
 
 [dependencies]
 # This is the only dependency.
