@@ -1,0 +1,17 @@
+[package]
+name = "arioso"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.85"
+license = "MPL-2.0"
+description = "An audio middleware for games, written from scratch: events, parameters and sound banks, buses and effects, spatialization, WAV and Ogg Vorbis decoding, profiling and live tuning."
+documentation = "https://docs.rs/arioso"
+readme = "README.md"
+keywords = ["audio", "gamedev", "mixer", "vorbis", "spatial"]
+categories = ["multimedia::audio", "game-development"]
+
+[dependencies]
+# This is the only dependency.
+# The crate uses it to reach the output device of the system, and for nothing else (see `src/output.rs`).
+# The crate does by itself everything that it can do by itself.
+cpal = "0.18"

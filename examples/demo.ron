@@ -1,0 +1,70 @@
+// The description of a sound bank.
+// The `arioso-bank` tool makes a bank from this file:
+//
+//     cargo run --release --bin arioso-bank -- examples/demo.ron demo.bank
+//
+// The sounds are the recordings that the tests of the crate use.
+// Their file names are relative to this file.
+Bank(
+    sounds: [
+        Sound(name: "chirp", file: "../tests/fixtures/mono_8k_libvorbis_q2.ogg"),
+        Sound(name: "sweep", file: "../tests/fixtures/stereo_22k_libvorbis_q4.ogg"),
+        // A real piece of music is too long to keep decoded in memory.
+        // So this sound is decoded while it plays.
+        Sound(name: "theme", file: "../tests/fixtures/stereo_44k_ffmpeg_native.ogg", streamed: true),
+    ],
+    buses: [
+        // The world bus goes through a filter.
+        // The filter is wide open until a parameter closes it.
+        // The world bus also sends some of its sound to the room bus.
+        Bus(
+            name: "world",
+            effects: [Filter(kind: LowPass, frequency: 20000.0)],
+            sends: [Send(to: "room", gain: 0.3)],
+        ),
+        Bus(name: "creatures", output: "world", voice_limit: 8),
+        Bus(name: "room", effects: [Reverb(decay: 2.5, dry: 0.0, wet: 1.0)]),
+    ],
+    parameters: [
+        // How far under water the listener is, from 0 to 1.
+        Parameter(name: "depth", value: 0.0),
+    ],
+    events: [
+        Event(
+            name: "call",
+            sounds: ["chirp", "sweep"],
+            bus: "creatures",
+            gain_variation: 0.3,
+            // In semitones, up and down.
+            pitch_variation: 2.0,
+            priority: Low,
+            limit: 3,
+            // The sound has its full gain within two metres.
+            // The gain is halved each time the distance doubles.
+            // The sound is silent at sixty metres.
+            // The sound is also duller when it is further away, down to what is under 1500 Hz.
+            attenuation: Attenuation(
+                min_distance: 2.0,
+                max_distance: 60.0,
+                rolloff: Inverse,
+                far_cutoff: 1500.0,
+            ),
+            // Each call also sounds in the room by itself, in addition to what the world bus sends there.
+            // Something that stands in the way of a creature cuts off its call, but not the answer of the room.
+            send: Send(to: "room", gain: 0.2),
+        ),
+        // Music is an event like any other, but its sound is decoded while it plays.
+        // The music fades in over two seconds.
+        // When the event is stopped, the music fades out over four seconds.
+        Event(name: "music", sounds: ["theme"], looping: true, fade_in: 2.0, fade_out: 4.0),
+    ],
+    bindings: [
+        Binding(
+            parameter: "depth",
+            target: EffectSetting(bus: "world", effect: 0, setting: FilterFrequency),
+            curve: [(0.0, 20000.0), (0.15, 1500.0), (1.0, 250.0)],
+        ),
+        Binding(parameter: "depth", target: BusGain("world"), curve: [(0.0, 1.0), (1.0, 0.7)]),
+        Binding(parameter: "depth", target: EventPitch("call"), curve: [(0.0, 1.0), (1.0, 0.8)]),
+    ],
+)

@@ -1,0 +1,7 @@
+# The files that cargo builds.
+/target
+/*.a
+
+# IDE
+/.vscode/
+/.lapce/

@@ -1,0 +1,201 @@
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+// If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! Vorbis header packets.
+//! This decoder parses only the identification header (packet 0) into a structure that the decoder uses.
+//! The comment header (packet 1) holds nothing that changes the decoded audio: it holds only a vendor string and free-form tag metadata.
+//! So the decoder only checks that the comment header has the framing that every header packet requires, and the decoder never interprets the content.
+//! `crate::wav` makes the same simplification for a WAV chunk that it does not recognize: the chunk is skipped, not decoded.
+//! The setup header (packet 2, by far the largest) is in its own modules (`codebook.rs`, `floor.rs`, `residue.rs`, `mapping.rs`).
+
+use super::bitreader::BitReader;
+use crate::error::AudioError;
+
+const VORBIS_MAGIC: &[u8; 6] = b"vorbis";
+
+#[derive(Debug)]
+pub struct IdentificationHeader {
+    pub channels: u8,
+    pub sample_rate: u32,
+    /// The short block size and the long block size, as real numbers of samples.
+    /// The packet stores each size as a 4-bit exponent of a power of two, and the values here are already converted.
+    /// The sizes are always powers of two in `64..=8192`, with `blocksize_0 <= blocksize_1`.
+    pub blocksize_0: u32,
+    pub blocksize_1: u32,
+}
+
+/// Reads and checks the one-byte packet type field and the 6-byte `"vorbis"` magic that every header packet starts with.
+/// This function is `pub(super)` and not private, because the parsing of the setup header (packet type 5) in `mod.rs` also uses this same check.
+pub(super) fn read_header_preamble(r: &mut BitReader, expected_type: u8) -> Result<(), AudioError> {
+    let packet_type = r.read(8)?;
+    if packet_type != expected_type as u32 {
+        return Err(AudioError::MalformedVorbisHeader(
+            "header packet type byte doesn't match what was expected",
+        ));
+    }
+    for &expected in VORBIS_MAGIC {
+        if r.read(8)? != expected as u32 {
+            return Err(AudioError::MalformedVorbisHeader(
+                "header packet is missing the 'vorbis' magic string",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_identification(packet: &[u8]) -> Result<IdentificationHeader, AudioError> {
+    let mut r = BitReader::new(packet);
+    read_header_preamble(&mut r, 1)?;
+
+    let vorbis_version = r.read(32)?;
+    if vorbis_version != 0 {
+        return Err(AudioError::UnsupportedVorbisFeature(
+            "vorbis_version field is not 0",
+        ));
+    }
+    let channels = r.read(8)? as u8;
+    if channels == 0 {
+        return Err(AudioError::MalformedVorbisHeader("audio_channels is zero"));
+    }
+    let sample_rate = r.read(32)?;
+    if sample_rate == 0 {
+        return Err(AudioError::MalformedVorbisHeader(
+            "audio_sample_rate is zero",
+        ));
+    }
+    let _bitrate_maximum = r.read(32)?;
+    let _bitrate_nominal = r.read(32)?;
+    let _bitrate_minimum = r.read(32)?;
+    let blocksize_0_exp = r.read(4)?;
+    let blocksize_1_exp = r.read(4)?;
+    let framing_flag = r.read_bit()?;
+    if !framing_flag {
+        return Err(AudioError::MalformedVorbisHeader(
+            "identification header framing bit is not set",
+        ));
+    }
+
+    if !(6..=13).contains(&blocksize_0_exp) || !(6..=13).contains(&blocksize_1_exp) {
+        return Err(AudioError::MalformedVorbisHeader(
+            "a block size exponent is out of the valid 6..=13 range",
+        ));
+    }
+    if blocksize_0_exp > blocksize_1_exp {
+        return Err(AudioError::MalformedVorbisHeader(
+            "blocksize_0 must not exceed blocksize_1",
+        ));
+    }
+
+    Ok(IdentificationHeader {
+        channels,
+        sample_rate,
+        blocksize_0: 1 << blocksize_0_exp,
+        blocksize_1: 1 << blocksize_1_exp,
+    })
+}
+
+/// Confirms that packet 1 really is a comment header: the packet type and the magic must match.
+/// The function does not parse the content of the packet.
+/// See the module documentation for the reason why the vendor string and the user comments are never read.
+pub fn validate_comment_header(packet: &[u8]) -> Result<(), AudioError> {
+    let mut r = BitReader::new(packet);
+    read_header_preamble(&mut r, 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_identification_packet(
+        channels: u8,
+        sample_rate: u32,
+        blocksize_0_exp: u8,
+        blocksize_1_exp: u8,
+        framing: bool,
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.push(1);
+        p.extend_from_slice(VORBIS_MAGIC);
+        p.extend_from_slice(&0u32.to_le_bytes()); // vorbis_version.
+        p.push(channels);
+        p.extend_from_slice(&sample_rate.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes()); // bitrate_maximum.
+        p.extend_from_slice(&0u32.to_le_bytes()); // bitrate_nominal.
+        p.extend_from_slice(&0u32.to_le_bytes()); // bitrate_minimum.
+        p.push(blocksize_0_exp | (blocksize_1_exp << 4));
+        p.push(u8::from(framing));
+        p
+    }
+
+    #[test]
+    fn parses_a_well_formed_identification_header() {
+        let packet = build_identification_packet(2, 44_100, 8, 11, true);
+        let header = parse_identification(&packet).expect("should parse");
+        assert_eq!(header.channels, 2);
+        assert_eq!(header.sample_rate, 44_100);
+        assert_eq!(header.blocksize_0, 256);
+        assert_eq!(header.blocksize_1, 2048);
+    }
+
+    #[test]
+    fn rejects_a_missing_magic_string() {
+        let mut packet = build_identification_packet(2, 44_100, 8, 11, true);
+        packet[3] = b'X'; // Change one byte of "vorbis" to a wrong value.
+        let err = parse_identification(&packet).unwrap_err();
+        assert_eq!(
+            err,
+            AudioError::MalformedVorbisHeader("header packet is missing the 'vorbis' magic string")
+        );
+    }
+
+    #[test]
+    fn rejects_an_unset_framing_bit() {
+        let packet = build_identification_packet(2, 44_100, 8, 11, false);
+        let err = parse_identification(&packet).unwrap_err();
+        assert_eq!(
+            err,
+            AudioError::MalformedVorbisHeader("identification header framing bit is not set")
+        );
+    }
+
+    #[test]
+    fn rejects_blocksize_0_greater_than_blocksize_1() {
+        let packet = build_identification_packet(2, 44_100, 11, 8, true);
+        let err = parse_identification(&packet).unwrap_err();
+        assert_eq!(
+            err,
+            AudioError::MalformedVorbisHeader("blocksize_0 must not exceed blocksize_1")
+        );
+    }
+
+    #[test]
+    fn rejects_zero_channels() {
+        let packet = build_identification_packet(0, 44_100, 8, 11, true);
+        let err = parse_identification(&packet).unwrap_err();
+        assert_eq!(
+            err,
+            AudioError::MalformedVorbisHeader("audio_channels is zero")
+        );
+    }
+
+    #[test]
+    fn validate_comment_header_accepts_type_3_with_magic() {
+        let mut packet = vec![3];
+        packet.extend_from_slice(VORBIS_MAGIC);
+        packet.extend_from_slice(b"whatever else, never parsed");
+        validate_comment_header(&packet).expect("should validate");
+    }
+
+    #[test]
+    fn validate_comment_header_rejects_the_wrong_packet_type() {
+        let mut packet = vec![1]; // This is the type of the identification header, not 3.
+        packet.extend_from_slice(VORBIS_MAGIC);
+        let err = validate_comment_header(&packet).unwrap_err();
+        assert_eq!(
+            err,
+            AudioError::MalformedVorbisHeader(
+                "header packet type byte doesn't match what was expected"
+            )
+        );
+    }
+}
