@@ -1,4 +1,4 @@
-# arioso
+# Arioso
 
 `arioso` is an audio middleware for games.
 It is written in Rust, and it does all of its work itself: file parsing, decoding, resampling and mixing are all in this crate.

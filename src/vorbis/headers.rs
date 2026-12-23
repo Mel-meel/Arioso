@@ -94,12 +94,77 @@ pub fn parse_identification(packet: &[u8]) -> Result<IdentificationHeader, Audio
     })
 }
 
-/// Confirms that packet 1 really is a comment header: the packet type and the magic must match.
-/// The function does not parse the content of the packet.
-/// See the module documentation for the reason why the vendor string and the user comments are never read.
+fn read_u32_le(packet: &[u8], pos: &mut usize) -> Result<u32, AudioError> {
+    let end = pos.checked_add(4).ok_or(
+        AudioError::MalformedVorbisHeader("comment header length overflow"),
+    )?;
+    let bytes: [u8; 4] = packet
+        .get(*pos..end)
+        .ok_or(AudioError::MalformedVorbisHeader(
+            "truncated comment header",
+        ))?
+        .try_into()
+        .expect("slice has exactly 4 bytes");
+
+    *pos = end;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn skip_bytes(packet: &[u8], pos: &mut usize, len: u32) -> Result<(), AudioError> {
+    let len = usize::try_from(len).map_err(|_| {
+        AudioError::MalformedVorbisHeader("comment field length is too large")
+    })?;
+    let end = pos.checked_add(len).ok_or(
+        AudioError::MalformedVorbisHeader("comment header length overflow"),
+    )?;
+    if end > packet.len() {
+        return Err(AudioError::MalformedVorbisHeader(
+            "truncated comment header",
+        ));
+    }
+    *pos = end;
+    Ok(())
+}
+
+/// Checks the comment-header structure and its framing bit, without interpreting
+/// the vendor string or user comments.
 pub fn validate_comment_header(packet: &[u8]) -> Result<(), AudioError> {
-    let mut r = BitReader::new(packet);
-    read_header_preamble(&mut r, 3)
+    // The packet type and "vorbis" signature occupy the first 7 bytes.
+    if packet.len() < 7 {
+        return Err(AudioError::MalformedVorbisHeader(
+            "truncated comment header",
+        ));
+    }
+    if packet[0] != 3 {
+        return Err(AudioError::MalformedVorbisHeader(
+            "header packet type byte doesn't match what was expected",
+        ));
+    }
+    if &packet[1..7] != VORBIS_MAGIC {
+        return Err(AudioError::MalformedVorbisHeader(
+            "header packet is missing the 'vorbis' magic string",
+        ));
+    }
+    let mut pos = 7;
+    // Vendor string: length followed by that many bytes.
+    let vendor_len = read_u32_le(packet, &mut pos)?;
+    skip_bytes(packet, &mut pos, vendor_len)?;
+    // User comments: count, then repeated length-and-bytes entries.
+    let comment_count = read_u32_le(packet, &mut pos)?;
+    for _ in 0..comment_count {
+        let comment_len = read_u32_le(packet, &mut pos)?;
+        skip_bytes(packet, &mut pos, comment_len)?;
+    }
+    // The framing bit is the low bit of the next byte.
+    let framing_byte = *packet.get(pos).ok_or(
+        AudioError::MalformedVorbisHeader("truncated comment header"),
+    )?;
+    if framing_byte & 1 == 0 {
+        return Err(AudioError::MalformedVorbisHeader(
+            "comment header framing bit is not set",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -179,14 +244,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_comment_header_accepts_type_3_with_magic() {
-        let mut packet = vec![3];
-        packet.extend_from_slice(VORBIS_MAGIC);
-        packet.extend_from_slice(b"whatever else, never parsed");
-        validate_comment_header(&packet).expect("should validate");
-    }
-
-    #[test]
     fn validate_comment_header_rejects_the_wrong_packet_type() {
         let mut packet = vec![1]; // This is the type of the identification header, not 3.
         packet.extend_from_slice(VORBIS_MAGIC);
@@ -198,4 +255,23 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn validate_comment_header_accepts_a_well_formed_header() {
+        let mut packet = vec![3];
+        packet.extend_from_slice(VORBIS_MAGIC);
+        let vendor = b"a vendor";
+        packet.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        packet.extend_from_slice(vendor);
+        // Two comments, and one of them is empty.
+        packet.extend_from_slice(&2u32.to_le_bytes());
+        let comment = b"TITLE=never interpreted";
+        packet.extend_from_slice(&(comment.len() as u32).to_le_bytes());
+        packet.extend_from_slice(comment);
+        packet.extend_from_slice(&0u32.to_le_bytes());
+        // The framing bit.
+        packet.push(1);
+        validate_comment_header(&packet).expect("should validate");
+  }
+
 }
