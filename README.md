@@ -39,6 +39,10 @@ The other systems that `cpal` reaches should work, but the crate was not tested 
 - **Buses**: the engine mixes sounds through a graph of sub-mixes ("music", "effects", ...).
   Each sub-mix is a bus and has its own gain.
   The buses are nested down to a master bus, and there are sends between buses.
+- **Pause**: the game can put a bus on pause.
+  Everything that plays into the bus then waits: the sounds, the fades, the streams and the tails of the effects.
+  All of it continues later from the same place, and the other buses play on.
+  So a game on pause stops the sounds of its world and keeps the sounds of its menu.
 - **Effects**: each bus has a chain of effects, and the chain processes everything that is mixed into the bus.
   The effects are a filter (low-pass, high-pass, band-pass, notch, peak, shelves), a delay, a reverb, a compressor and a look-ahead limiter.
   An effect can also be your own code.
@@ -158,6 +162,11 @@ engine.set_bus_send(world, room, 0.4)?;
 // Under water, the sound of the world is muffled.
 let muffle = engine.add_effect(world, Filter::low_pass(20_000.0))?;
 engine.set_effect(muffle, Filter::low_pass(500.0))?;
+
+// The game is on pause: the sounds of the world wait, and the sounds on the other buses play on.
+engine.set_bus_paused(world, true);
+// The game goes on: each sound of the world continues from the place where it stopped.
+engine.set_bus_paused(world, false);
 ```
 
 Start as many sounds as the game has.

@@ -51,6 +51,7 @@
 //! The engine mixes sounds through buses (`bus.rs`; see [`AudioEngine::create_bus`]).
 //! A bus is a sub-mix, such as "music" or "effects", and each bus has its own gain.
 //! A bus plays into another bus, and the last bus is [`BusId::MASTER`].
+//! A bus can be put on pause, and everything that plays into the bus then waits and continues later from the same place ([`AudioEngine::set_bus_paused`]).
 //! A bus can have effects, and an effect processes everything that is mixed into the bus.
 //! An effect can be a [`Filter`], a [`Delay`], a [`Reverb`], a [`Compressor`], a [`Limiter`], or code that the caller writes (`effect/`; see [`AudioEngine::add_effect`]).
 //!
@@ -480,6 +481,52 @@ impl AudioEngine {
     /// The engine ignores a bus that no longer exists.
     pub fn set_bus_gain(&self, bus: BusId, gain: f32) {
         self.control().set_bus_gain(bus, gain);
+    }
+
+    /// Puts a bus on pause, or lets the bus go on.
+    /// A game uses this when the game itself is on pause: the sounds of the world stop, and the sounds of the menu, which play into another bus, continue.
+    ///
+    /// ```no_run
+    /// # use arioso::{AudioEngine, BusId};
+    /// let engine = AudioEngine::new();
+    /// let world = engine.create_bus(BusId::MASTER)?;
+    /// let menu = engine.create_bus(BusId::MASTER)?;
+    /// // The player opens the menu: the sounds of the world stop, and the sounds of the menu continue.
+    /// engine.set_bus_paused(world, true);
+    /// // The player closes the menu: each sound of the world continues from the place where it stopped.
+    /// engine.set_bus_paused(world, false);
+    /// # Ok::<(), arioso::BusError>(())
+    /// ```
+    ///
+    /// On pause, time stops for the bus.
+    /// The voices that play into the bus do not move forward: a sound stays at the frame that it has reached, a fade stays at its level, and a stream is not decoded any further.
+    /// The effects of the bus keep what they hold, for example the tail of a reverb.
+    /// The buses that play into the bus stop in the same way, with their voices and their effects.
+    /// When the bus goes on, all of this continues from the same place, and no part of any sound is lost.
+    /// On [`BusId::MASTER`], the pause stops everything.
+    ///
+    /// The bus does not stop at once, and it does not come back at once: both take a few milliseconds, so that the listener hears no click.
+    /// What the bus sends to other buses stops with the bus.
+    /// What other buses and other voices send to the bus during the pause is lost.
+    ///
+    /// A voice that is started on a bus on pause starts when the bus goes on.
+    /// A voice on such a bus is still active ([`AudioEngine::is_voice_active`]) and still counts for [`MAX_VOICES`].
+    /// But nobody hears the voice, so the voice does not count for the limits on the voices that are heard ([`AudioEngine::set_bus_voice_limit`]).
+    /// When the program stops such a voice, or fades it out, the voice ends at once, because there is nothing to fade.
+    /// The engine keeps the values that the program sets during the pause (a gain, a position, a parameter), and the sounds move to these values when the bus goes on.
+    ///
+    /// A pause on a bus that is already on pause changes nothing, and the pauses are not counted: one call lets the bus go on.
+    /// The engine ignores a bus that no longer exists.
+    pub fn set_bus_paused(&self, bus: BusId, paused: bool) {
+        self.control().set_bus_paused(bus, paused);
+    }
+
+    /// Returns whether the program put `bus` on pause, and did not let the bus go on since (see [`AudioEngine::set_bus_paused`]).
+    /// The answer is about this bus only.
+    /// A bus that plays into a bus on pause is stopped too, but the answer for it is `false` if the program did not put it on pause itself.
+    /// The answer is `false` for a bus that no longer exists.
+    pub fn is_bus_paused(&self, bus: BusId) -> bool {
+        self.control().is_bus_paused(bus)
     }
 
     /// Limits the number of voices that play into `bus` and that are heard at the same time.
@@ -2969,5 +3016,91 @@ mod tests {
             let error = (value - tone_at(n as f64 / 48_000.0)).abs();
             assert!(error < 1e-4, "frame {n}: off by {error}");
         }
+    }
+
+    #[test]
+    fn a_game_on_pause_stops_the_sounds_of_its_world_and_keeps_the_others() {
+        let engine = AudioEngine::with_device_at(48_000);
+        let world = engine.create_bus(BusId::MASTER).unwrap();
+        let menu = engine.create_bus(BusId::MASTER).unwrap();
+        assert!(!engine.is_bus_paused(world));
+
+        // One second of music in the world, which a thread decodes while the music plays.
+        let tone = Tone {
+            samples: vec![0.25; 44_100],
+            next: 0,
+        };
+        let music = engine.play_stream_on(world, tone, VoicePosition::Fixed, false, 1.0);
+        // A loop in the world, from an event that says that its instances go out over two seconds.
+        let hum = Arc::new(Clip {
+            samples: vec![0.125; 4800],
+            sample_rate: 48_000,
+            channels: 1,
+        });
+        let humming = engine.create_event(Event {
+            bus: world,
+            looping: true,
+            fade_out: 2.0,
+            ..Event::new([hum])
+        });
+        let hum = engine.post_event(humming, VoicePosition::Fixed);
+        // The frames in which the music is heard are counted: the hum alone is quieter than that.
+        let mut heard = 0;
+        mix_until(&engine, |out| {
+            heard += out.iter().filter(|&&sample| sample > 0.2).count();
+            out[255] > 0.3
+        });
+
+        // The game goes on pause.
+        engine.set_bus_paused(world, true);
+        assert!(engine.is_bus_paused(world));
+        assert!(!engine.is_bus_paused(menu) && !engine.is_bus_paused(BusId::MASTER));
+        // The music plays 240 more frames, which go down to silence.
+        let out = mix_left(&engine, 480, 48_000);
+        assert!(out[..239].iter().all(|&sample| sample > 0.0));
+        assert!(out[239..].iter().all(|&sample| sample == 0.0));
+        heard += 240;
+
+        // The menu makes its sounds, and the listener hears these sounds and nothing else.
+        let click = Arc::new(Clip {
+            samples: vec![0.5; 4800],
+            sample_rate: 48_000,
+            channels: 1,
+        });
+        engine.play_one_shot_on(menu, click, VoicePosition::Fixed, 1.0);
+        // The pause lasts longer than the music: two seconds.
+        let out = mix_left(&engine, 96_000, 48_000);
+        assert!(out[..4800].iter().all(|&sample| sample == 0.5));
+        assert!(out[4800..].iter().all(|&sample| sample == 0.0));
+        assert!(engine.is_voice_active(music) && engine.is_voice_active(hum));
+        assert_eq!(engine.audible_voice_count(), 0);
+
+        // The player leaves the game from the menu: the hum is stopped, and it does not wait for the end of the pause to fade out.
+        engine.stop_event(humming);
+        mix_left(&engine, 256, 48_000);
+        assert!(!engine.is_voice_active(hum));
+        assert!(engine.is_voice_active(music));
+
+        // The game goes on, and the music with it, from the place where the music stopped.
+        // In the end, the listener has heard one second of music, and no part of it two times.
+        engine.set_bus_paused(world, false);
+        assert!(!engine.is_bus_paused(world));
+        heard += mix_until(&engine, |_| !engine.is_voice_active(music));
+        assert!(
+            (47_900..=48_100).contains(&heard),
+            "{heard} frames of music"
+        );
+
+        // A bus that does not exist is not on pause, and the engine ignores a pause for it.
+        engine.set_bus_paused(menu, true);
+        engine.remove_bus(menu).unwrap();
+        assert!(!engine.is_bus_paused(menu));
+        engine.set_bus_paused(menu, true);
+        assert!(!engine.is_bus_paused(menu));
+        // An engine that mixes nothing still knows what was put on pause.
+        let silent = AudioEngine::without_output();
+        let bus = silent.create_bus(BusId::MASTER).unwrap();
+        silent.set_bus_paused(bus, true);
+        assert!(silent.is_bus_paused(bus));
     }
 }

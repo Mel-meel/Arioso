@@ -30,6 +30,10 @@
 //! The [`Buses`] live with the audio thread.
 //! The [`Buses`] hold the samples, and they only see changes that the table has already accepted.
 //!
+//! A bus can be put on pause (see [`Flow`]).
+//! Time then stops for the bus, for its effects, for the voices that play into it, and for the buses that play into it.
+//! All of them continue later from the place where they stopped.
+//!
 //! A bus is stereo, whatever the device is.
 //! The layout of the device is given only to the sum of the master, as the last step (see [`Buses::mix_down`]).
 
@@ -287,6 +291,104 @@ impl BusTable {
     }
 }
 
+/// How time passes on a bus during one block.
+///
+/// A bus is *held* when it was put on pause, or when the bus that it plays into is held.
+/// So a pause on one bus holds everything that plays into this bus, directly or through other buses.
+/// A send does not hold a bus: a bus that only receives a send from a held bus continues to run.
+///
+/// A held bus does not stop at the frame where it is held, and a bus that is no longer held does not come back at once.
+/// A sound that is cut in the middle of its wave makes a click.
+/// So the bus takes a few milliseconds to stop and a few milliseconds to come back, the same few milliseconds as a change of gain (see `DECLICK_SECONDS` in `crate::mixer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flow {
+    /// The bus runs as usual.
+    Running,
+    /// The bus has just been held.
+    /// The bus runs for the first frames of the block only, and what leaves the bus goes down to silence over these frames.
+    Stopping,
+    /// The bus is held.
+    /// The bus does nothing: no voice moves forward, no effect runs, and nothing leaves the bus.
+    Frozen,
+    /// The bus is no longer held.
+    /// The bus runs for the whole block, and what leaves the bus comes up from silence over the first frames.
+    Starting,
+}
+
+impl Flow {
+    /// The state of a bus in a new block.
+    /// `self` is the state of the bus in the previous block, and `held` says whether the bus is held now.
+    fn next(self, held: bool) -> Flow {
+        let ran = matches!(self, Flow::Running | Flow::Starting);
+        match (ran, held) {
+            (true, false) => Flow::Running,
+            (true, true) => Flow::Stopping,
+            (false, true) => Flow::Frozen,
+            (false, false) => Flow::Starting,
+        }
+    }
+
+    /// Whether the bus is held in this block.
+    fn held(self) -> bool {
+        matches!(self, Flow::Stopping | Flow::Frozen)
+    }
+
+    /// The number of frames that the bus runs for, in a block of `frames` frames.
+    /// A change of state takes `declick` frames.
+    /// The voices that play into the bus move forward by the same number of frames.
+    pub fn span(self, frames: usize, declick: usize) -> usize {
+        match self {
+            Flow::Running | Flow::Starting => frames,
+            Flow::Stopping => declick.min(frames),
+            Flow::Frozen => 0,
+        }
+    }
+
+    /// How much of what leaves the bus passes at `frame`, from 0 (nothing) to 1 (all of it).
+    fn level(self, frame: usize, declick: usize) -> f32 {
+        let along = ((frame + 1) as f32 / declick.max(1) as f32).min(1.0);
+        match self {
+            Flow::Running => 1.0,
+            Flow::Stopping => 1.0 - along,
+            Flow::Frozen => 0.0,
+            Flow::Starting => along,
+        }
+    }
+}
+
+/// What passes from one bus to another bus during one block.
+/// This is also what passes from a voice to the bus that the voice sends to.
+///
+/// When both ends run as usual, everything passes.
+/// When one end is frozen, nothing passes: a frozen bus gives nothing, and a frozen bus takes nothing.
+/// When one end is stopping or starting, the sound goes down to silence, or comes up from silence.
+/// The sound does this even when both ends stop together, or start together.
+/// The two ends can come back at two different times, and then one end would find a jump in what the other end gives.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Gate {
+    from: Flow,
+    to: Flow,
+    /// The number of frames that a bus takes to stop or to start.
+    declick: usize,
+}
+
+impl Gate {
+    /// Everything passes, at every frame.
+    pub fn is_open(&self) -> bool {
+        self.from == Flow::Running && self.to == Flow::Running
+    }
+
+    /// Nothing passes, at any frame.
+    pub fn is_shut(&self) -> bool {
+        self.from == Flow::Frozen || self.to == Flow::Frozen
+    }
+
+    /// How much passes at `frame`, a frame of the block: from 0 (nothing) to 1 (all of it).
+    pub fn at(&self, frame: usize) -> f32 {
+        self.from.level(frame, self.declick) * self.to.level(frame, self.declick)
+    }
+}
+
 /// A gain that moves from the value at the end of the previous block to the value that was set.
 /// The gain reaches the new value after `frames` frames, and keeps this value after that.
 /// The move takes the same few milliseconds as the gains of a voice, for the same reason (see `DECLICK_SECONDS` in `crate::mixer`).
@@ -366,6 +468,8 @@ pub(crate) struct Bus {
     /// The number of voices that can be heard at the same time, among the voices that play into the bus, directly or through other buses.
     /// The value is `None` when all the voices can be heard (see `crate::voices`).
     voice_limit: Option<u16>,
+    /// The bus was put on pause (see [`Flow`]).
+    paused: bool,
 }
 
 impl Bus {
@@ -385,6 +489,7 @@ impl Bus {
                 Some(_) => None,
                 None => Some(DEFAULT_VOICE_LIMIT as u16),
             },
+            paused: false,
         }
     }
 
@@ -417,6 +522,9 @@ pub(crate) struct Buses {
     peaks: [(f32, f32); MAX_BUSES],
     /// While the levels are measured, the time that each effect of each bus has used since the last time that these times were taken.
     costs: [[EffectCost; MAX_BUS_EFFECTS]; MAX_BUSES],
+    /// How time passes on each bus in the block that is being mixed (see [`Buses::settle_flows`]).
+    /// The value for a slot that has no bus means nothing.
+    flows: [Flow; MAX_BUSES],
 }
 
 impl Buses {
@@ -433,6 +541,7 @@ impl Buses {
             metering: false,
             peaks: [(0.0, 0.0); MAX_BUSES],
             costs: [[EffectCost::default(); MAX_BUS_EFFECTS]; MAX_BUSES],
+            flows: [Flow::Running; MAX_BUSES],
         };
         buses.reorder();
         buses
@@ -476,6 +585,13 @@ impl Buses {
             return Some(bus);
         };
         let previous = place.replace(bus);
+        // A bus that is made under a held bus is frozen from the start, so the voices that are started on it lose none of their first frames.
+        // A bus never takes over the pause of a bus that had its slot before.
+        self.flows[slot as usize] = if self.is_held(slot) {
+            Flow::Frozen
+        } else {
+            Flow::Running
+        };
         self.reorder();
         previous
     }
@@ -518,6 +634,67 @@ impl Buses {
     pub fn set_gain(&mut self, slot: u16, gain: f32) {
         if let Some(bus) = self.bus(slot) {
             bus.gain = gain;
+        }
+    }
+
+    /// Puts the bus in `slot` on pause, or lets the bus go on.
+    /// The change is seen at the start of the next block (see [`Buses::settle_flows`]).
+    pub fn set_paused(&mut self, slot: u16, paused: bool) {
+        if let Some(bus) = self.bus(slot) {
+            bus.paused = paused;
+        }
+    }
+
+    /// Whether the bus that a voice aimed at `slot` plays into is held now: the bus is on pause, or a bus that it plays through is on pause.
+    /// This is what the pauses say now, and the block that is mixed next will follow it.
+    pub fn is_held(&self, slot: u16) -> bool {
+        let mut slot = self.resolve(slot);
+        // The graph has no loop, so the way down to the master is never longer than the number of buses.
+        for _ in 0..MAX_BUSES {
+            let Some(Some(bus)) = self.slots.get(slot as usize) else {
+                return false;
+            };
+            if bus.paused {
+                return true;
+            }
+            match bus.output {
+                Some(output) => slot = output,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Finds how time passes on each bus in the block that starts now, from how it passed in the previous block and from the pauses.
+    /// The mixer calls this once for each block, before it mixes anything.
+    pub fn settle_flows(&mut self) {
+        // A bus comes after the bus that it plays into, so the state of that bus is already the state for this block.
+        for index in (0..self.ordered).rev() {
+            let slot = self.order[index] as usize;
+            let Some(bus) = &self.slots[slot] else {
+                continue;
+            };
+            let under_a_held_bus = bus
+                .output
+                .and_then(|output| self.flows.get(output as usize))
+                .is_some_and(|flow| flow.held());
+            self.flows[slot] = self.flows[slot].next(bus.paused || under_a_held_bus);
+        }
+    }
+
+    /// How time passes, in the block that is being mixed, on the bus that a voice aimed at `slot` plays into.
+    pub fn flow(&self, slot: u16) -> Flow {
+        self.flows[self.resolve(slot) as usize]
+    }
+
+    /// What passes, in the block that is being mixed, from something that runs as `from` says to the bus in `slot`.
+    /// A change of state takes `declick` frames.
+    pub fn gate(&self, from: Flow, slot: u16, declick: usize) -> Gate {
+        let to = self.flows.get(slot as usize).copied();
+        Gate {
+            from,
+            to: to.unwrap_or(Flow::Running),
+            declick,
         }
     }
 
@@ -635,9 +812,12 @@ impl Buses {
     }
 
     /// Empties every bus, so that the buses are ready for a block of `frames` frames.
+    /// A frozen bus is left as it is, because nothing reads what is in it.
     pub fn clear(&mut self, frames: usize) {
-        for bus in self.slots.iter_mut().flatten() {
-            bus.buffer[..frames * 2].fill(0.0);
+        for (bus, flow) in self.slots.iter_mut().zip(&self.flows) {
+            if let Some(bus) = bus.as_mut().filter(|_| *flow != Flow::Frozen) {
+                bus.buffer[..frames * 2].fill(0.0);
+            }
         }
     }
 
@@ -667,16 +847,31 @@ impl Buses {
     ///
     /// During this work, the effects of each bus process the sum of the bus, and then the gain of the bus is applied.
     /// The gain of the bus, and the gain of each send, glide to their new values over `declick` frames.
+    ///
+    /// A bus that is frozen is left out (see [`Flow`]).
+    /// A bus that stops is mixed down for its first `declick` frames only.
+    /// What goes from a bus to another bus, or to the device, goes through a [`Gate`].
     pub fn mix_down(&mut self, out: &mut [f32], channels: usize, declick: usize) {
         let frames = out.len() / channels;
         for index in 0..self.ordered {
             let slot = self.order[index] as usize;
+            let flow = self.flows[slot];
             // The bus is taken out of the table while it is mixed down, so that the buses that it plays into can be reached.
             let Some(mut bus) = self.slots[slot].take() else {
                 continue;
             };
+            if flow == Flow::Frozen {
+                // The effects of the bus keep what they hold, and the gains of the bus stay where they are.
+                // Nothing leaves the bus, so a master that is frozen gives silence to the device.
+                if bus.output.is_none() {
+                    out.fill(0.0);
+                }
+                self.slots[slot] = Some(bus);
+                continue;
+            }
+            let ran = flow.span(frames, declick);
             let gain = Glide::towards(&mut bus.settled_gain, finite_or_zero(bus.gain), declick);
-            let samples = &mut bus.buffer[..frames * 2];
+            let samples = &mut bus.buffer[..ran * 2];
             let costs = self.metering.then_some(&mut self.costs[slot]);
             bus.effects
                 .process(samples, &mut self.spare, declick, costs);
@@ -697,31 +892,62 @@ impl Buses {
 
             match bus.output {
                 Some(output) => {
-                    if let Some(target) = self.bus(output) {
-                        for (into, sample) in target.buffer.iter_mut().zip(samples.iter()) {
-                            *into += sample;
+                    let gate = self.gate(flow, output, declick);
+                    if let Some(target) = self.bus(output).filter(|_| !gate.is_shut()) {
+                        if gate.is_open() {
+                            for (into, sample) in target.buffer.iter_mut().zip(samples.iter()) {
+                                *into += sample;
+                            }
+                        } else {
+                            let pairs = target
+                                .buffer
+                                .chunks_exact_mut(2)
+                                .zip(samples.chunks_exact(2));
+                            for (frame, (into, pair)) in pairs.enumerate() {
+                                let level = gate.at(frame);
+                                into[0] += pair[0] * level;
+                                into[1] += pair[1] * level;
+                            }
                         }
                     }
                 }
                 None => {
-                    for (frame, pair) in out.chunks_exact_mut(channels).zip(samples.chunks_exact(2))
-                    {
+                    // The device always runs.
+                    let gate = Gate {
+                        from: flow,
+                        to: Flow::Running,
+                        declick,
+                    };
+                    let open = gate.is_open();
+                    let (heard, silent) = out.split_at_mut(ran * channels);
+                    let pairs = heard
+                        .chunks_exact_mut(channels)
+                        .zip(samples.chunks_exact(2));
+                    for (index, (frame, pair)) in pairs.enumerate() {
+                        let level = if open { 1.0 } else { gate.at(index) };
+                        let (left, right) = (pair[0] * level, pair[1] * level);
                         // Each value is halved before the addition, not after.
                         // The sum of two finite numbers can be an infinity.
-                        let mean = 0.5 * pair[0] + 0.5 * pair[1];
+                        let mean = 0.5 * left + 0.5 * right;
                         if channels >= 2 {
-                            frame[0] = pair[0];
-                            frame[1] = pair[1];
+                            frame[0] = left;
+                            frame[1] = right;
                             frame[2..].fill(mean);
                         } else {
                             frame[0] = mean;
                         }
                     }
+                    // A master that stops gives nothing after its last frame.
+                    silent.fill(0.0);
                 }
             }
 
             // The sends are done after the gain, because a send follows the fader of its bus.
             for send in &mut bus.sends {
+                let gate = self.gate(flow, send.to, declick);
+                if gate.is_shut() {
+                    continue;
+                }
                 let gain = Glide::towards(&mut send.settled, finite_or_zero(send.gain), declick);
                 let Some(target) = self
                     .slots
@@ -730,12 +956,17 @@ impl Buses {
                 else {
                     continue;
                 };
+                let open = gate.is_open();
                 let pairs = target
                     .buffer
                     .chunks_exact_mut(2)
                     .zip(samples.chunks_exact(2));
                 for (frame, (into, pair)) in pairs.enumerate() {
-                    let gain = gain.at(frame);
+                    let gain = if open {
+                        gain.at(frame)
+                    } else {
+                        gain.at(frame) * gate.at(frame)
+                    };
                     into[0] += bounded(pair[0] * gain);
                     into[1] += bounded(pair[1] * gain);
                 }
@@ -1063,5 +1294,226 @@ mod tests {
                 assert_eq!(frame, expected, "{channels} channels");
             }
         }
+    }
+
+    #[test]
+    fn a_bus_takes_one_block_to_stop_and_one_block_to_come_back() {
+        let mut flow = Flow::Running;
+        let mut seen = Vec::new();
+        for held in [false, true, true, true, false, false, true, false, true] {
+            flow = flow.next(held);
+            seen.push(flow);
+        }
+        use Flow::{Frozen, Running, Starting, Stopping};
+        let expected = [
+            Running, Stopping, Frozen, Frozen, Starting, Running, Stopping, Starting, Stopping,
+        ];
+        assert_eq!(seen, expected);
+
+        // A bus that stops runs for the time that the stop takes, and a frozen bus does not run.
+        assert_eq!(Running.span(480, 240), 480);
+        assert_eq!(Starting.span(480, 240), 480);
+        assert_eq!(Stopping.span(480, 240), 240);
+        assert_eq!(Stopping.span(100, 240), 100);
+        assert_eq!(Frozen.span(480, 240), 0);
+    }
+
+    #[test]
+    fn a_gate_lets_through_what_both_of_its_ends_let_through() {
+        use Flow::{Frozen, Running, Starting, Stopping};
+        let gate = |from, to| Gate {
+            from,
+            to,
+            declick: 4,
+        };
+        let levels = |gate: Gate| [0, 1, 2, 3, 4, 100].map(|frame| gate.at(frame));
+
+        assert!(gate(Running, Running).is_open());
+        assert_eq!(levels(gate(Running, Running)), [1.0; 6]);
+        // The sound is at silence on the last frame of a stop, and at its level on the last frame of a start.
+        for closing in [gate(Stopping, Running), gate(Running, Stopping)] {
+            assert!(!closing.is_open() && !closing.is_shut());
+            assert_eq!(levels(closing), [0.75, 0.5, 0.25, 0.0, 0.0, 0.0]);
+        }
+        for opening in [gate(Starting, Running), gate(Running, Starting)] {
+            assert!(!opening.is_open() && !opening.is_shut());
+            assert_eq!(levels(opening), [0.25, 0.5, 0.75, 1.0, 1.0, 1.0]);
+        }
+        // Two ends that stop together, or that start together, also bring the sound down and up.
+        assert_eq!(levels(gate(Stopping, Stopping))[3..], [0.0; 3]);
+        assert_eq!(levels(gate(Starting, Starting))[3..], [1.0; 3]);
+        assert!(levels(gate(Stopping, Stopping))[0] < 0.75);
+        // Nothing goes into a frozen bus, and nothing comes out of one.
+        for other in [Running, Stopping, Frozen, Starting] {
+            for shut in [gate(Frozen, other), gate(other, Frozen)] {
+                assert!(shut.is_shut() && !shut.is_open());
+                assert_eq!(levels(shut), [0.0; 6]);
+            }
+        }
+        // A stop that takes no time does not divide by zero.
+        let at_once = Gate {
+            from: Stopping,
+            to: Running,
+            declick: 0,
+        };
+        assert_eq!(at_once.at(0), 0.0);
+    }
+
+    /// The buses with three more buses: `outer` plays into the master, `inner` plays into `outer`, and `aside` plays into the master and gets a send from `inner`.
+    fn nested() -> (Buses, [u16; 3]) {
+        let mut buses = Buses::new();
+        let [outer, inner, aside] = [1, 2, 3];
+        // The inner bus is added first, so that the order of the slots is not the order of the graph.
+        assert!(buses.insert(inner, Bus::new(Some(outer))).is_none());
+        assert!(buses.insert(outer, Bus::new(Some(0))).is_none());
+        assert!(buses.insert(aside, Bus::new(Some(0))).is_none());
+        buses.set_send(inner, aside, 1.0);
+        (buses, [outer, inner, aside])
+    }
+
+    #[test]
+    fn a_pause_holds_a_bus_and_all_that_plays_into_it_and_nothing_else() {
+        use Flow::{Frozen, Running, Starting, Stopping};
+        let (mut buses, [outer, inner, aside]) = nested();
+        let flows = |buses: &mut Buses| {
+            buses.settle_flows();
+            [0, outer, inner, aside].map(|slot| buses.flow(slot))
+        };
+        assert_eq!(flows(&mut buses), [Running; 4]);
+
+        buses.set_paused(outer, true);
+        assert!(buses.is_held(outer) && buses.is_held(inner));
+        assert!(!buses.is_held(0) && !buses.is_held(aside));
+        // A send does not hold the bus that gets it.
+        assert_eq!(flows(&mut buses), [Running, Stopping, Stopping, Running]);
+        assert_eq!(flows(&mut buses), [Running, Frozen, Frozen, Running]);
+
+        // The inner bus is also put on pause, and then the pause of the outer bus ends.
+        buses.set_paused(inner, true);
+        buses.set_paused(outer, false);
+        assert!(!buses.is_held(outer) && buses.is_held(inner));
+        assert_eq!(flows(&mut buses), [Running, Starting, Frozen, Running]);
+        assert_eq!(flows(&mut buses), [Running, Running, Frozen, Running]);
+        buses.set_paused(inner, false);
+        assert_eq!(flows(&mut buses), [Running, Running, Starting, Running]);
+
+        // A pause of the master holds everything.
+        buses.set_paused(0, true);
+        assert!(
+            [0, outer, inner, aside]
+                .iter()
+                .all(|&slot| buses.is_held(slot))
+        );
+        assert_eq!(flows(&mut buses), [Stopping; 4]);
+        assert_eq!(flows(&mut buses), [Frozen; 4]);
+        // A slot with no bus counts as the master, as it does for a voice.
+        assert!(buses.is_held(40));
+        assert_eq!(buses.flow(40), Frozen);
+        buses.set_paused(0, false);
+        assert_eq!(flows(&mut buses), [Starting; 4]);
+
+        // A bus that is moved out from under a paused bus is no longer held, and a bus that takes the slot of a paused bus is not on pause.
+        buses.set_paused(outer, true);
+        flows(&mut buses);
+        flows(&mut buses);
+        buses.set_output(inner, 0);
+        assert_eq!(flows(&mut buses), [Running, Frozen, Starting, Running]);
+        let removed = buses.remove(outer);
+        assert!(removed.is_some_and(|bus| bus.paused));
+        assert!(buses.insert(outer, Bus::new(Some(0))).is_none());
+        assert!(!buses.is_held(outer));
+        assert_eq!(flows(&mut buses), [Running; 4]);
+    }
+
+    #[test]
+    fn a_frozen_bus_is_not_mixed_down_and_keeps_its_gain_where_it_is() {
+        let (mut buses, [outer, inner, aside]) = nested();
+        let fill = |buses: &mut Buses| {
+            buses.clear(8);
+            buses.input(inner, 8).fill(0.5);
+        };
+        let mut out = [9.0f32; 16];
+        buses.settle_flows();
+        fill(&mut buses);
+        buses.mix_down(&mut out, 2, 4);
+        // The inner bus is heard through the outer bus, and through the bus that it sends to.
+        assert_eq!(out, [1.0; 16]);
+
+        // The gain of the outer bus changes just before the pause: the bus glides to this gain while it stops.
+        buses.set_gain(outer, 0.5);
+        buses.set_paused(outer, true);
+        buses.settle_flows();
+        fill(&mut buses);
+        buses.mix_down(&mut out, 2, 4);
+        let left: Vec<f32> = out.chunks(2).map(|frame| frame[0]).collect();
+        assert!(
+            left[..4].windows(2).all(|pair| pair[1] < pair[0]),
+            "{left:?}"
+        );
+        assert_eq!(left[3..], [0.0; 5]);
+
+        // While the bus is frozen, a new gain is kept, and it is not reached.
+        buses.set_gain(outer, 0.25);
+        for _ in 0..3 {
+            buses.settle_flows();
+            fill(&mut buses);
+            buses.mix_down(&mut out, 2, 4);
+            assert_eq!(out, [0.0; 16]);
+        }
+        buses.meter(true);
+        buses.settle_flows();
+        fill(&mut buses);
+        buses.mix_down(&mut out, 2, 4);
+        assert_eq!(buses.take_peak(outer as usize), (0.0, 0.0));
+        assert_eq!(buses.take_peak(aside as usize), (0.0, 0.0));
+
+        // The bus comes back, and glides from the gain that it had when it stopped to the gain that it was given since.
+        buses.set_paused(outer, false);
+        buses.settle_flows();
+        fill(&mut buses);
+        buses.mix_down(&mut out, 2, 4);
+        let left: Vec<f32> = out.chunks(2).map(|frame| frame[0]).collect();
+        assert!(
+            left[..4].windows(2).all(|pair| pair[1] > pair[0]),
+            "{left:?}"
+        );
+        // A quarter of the inner bus through the outer bus, and all of the inner bus through its send.
+        assert_eq!(left[3..], [0.625; 5]);
+        assert!(buses.take_peak(outer as usize).0 > 0.0);
+
+        // A master that stops, and then a master that is frozen, give silence to the device, whatever the buffer of the device held.
+        buses.set_paused(0, true);
+        out.fill(9.0);
+        buses.settle_flows();
+        fill(&mut buses);
+        buses.mix_down(&mut out, 2, 4);
+        assert!(
+            out[..6]
+                .iter()
+                .all(|&sample| sample > 0.0 && sample < 0.625)
+        );
+        assert_eq!(out[6..], [0.0; 10]);
+        out.fill(9.0);
+        buses.settle_flows();
+        fill(&mut buses);
+        buses.mix_down(&mut out, 2, 4);
+        assert_eq!(out, [0.0; 16]);
+    }
+
+    #[test]
+    fn a_bus_made_under_a_held_bus_is_frozen_from_the_start() {
+        use Flow::{Frozen, Running, Starting};
+        let (mut buses, [outer, _, _]) = nested();
+        buses.set_paused(outer, true);
+        // The audio thread has not mixed a block since the pause, and the new bus is already frozen.
+        let [under, beside] = [4, 5];
+        assert!(buses.insert(under, Bus::new(Some(outer))).is_none());
+        assert!(buses.insert(beside, Bus::new(Some(0))).is_none());
+        assert_eq!((buses.flow(under), buses.flow(beside)), (Frozen, Running));
+        buses.settle_flows();
+        assert_eq!((buses.flow(under), buses.flow(beside)), (Frozen, Running));
+        buses.set_paused(outer, false);
+        buses.settle_flows();
+        assert_eq!((buses.flow(under), buses.flow(beside)), (Starting, Running));
     }
 }

@@ -16,6 +16,10 @@
 //! Such a voice is *virtual*.
 //! A virtual voice moves forward through its sound in silence, at the cost of a few sums per buffer, and the mixer mixes the voice again when the voice can be heard.
 //!
+//! A bus can be on pause (see `crate::bus`).
+//! A voice that plays into such a bus does not move forward at all, and nobody hears the voice.
+//! The voice continues from the same frame when the pause ends.
+//!
 //! The mixer comes in two halves, which [`Mixer::new`] makes together:
 //! - The [`Mixer`] itself belongs to the audio thread, which calls [`Mixer::fill_buffer`] from the callback of the device and calls nothing else.
 //! - The [`MixerControl`] is the half that every other thread uses, to send commands and to ask which voices are still playing.
@@ -45,7 +49,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use crate::bus::{BLOCK_FRAMES, Bus, BusError, BusId, BusTable, Buses, MAX_BUSES};
+use crate::bus::{BLOCK_FRAMES, Bus, BusError, BusId, BusTable, Buses, Flow, Gate, MAX_BUSES};
 use crate::clip::Clip;
 use crate::downmix::{fold, stereo_gains};
 use crate::effect::{Effect, EffectError, EffectId, EffectTable, Processor, Unit};
@@ -314,6 +318,8 @@ pub enum AudioCommand {
         from: u16,
         to: u16,
     },
+    /// Puts a bus on pause, or lets the bus go on.
+    SetBusPaused(u16, bool),
     /// Limits how many of the voices that play into a bus are heard at the same time.
     /// With `None`, all of these voices can be heard.
     SetBusVoiceLimit(u16, Option<u16>),
@@ -442,6 +448,8 @@ struct Voice {
     /// The voice was asked to stop.
     /// The voice fades out over the next buffer, and then the voice is finished.
     stopping: bool,
+    /// The voice waited in the previous block, because of a pause of its bus, so the voice did not move (see `crate::bus`).
+    paused: bool,
     /// The voice is finished.
     /// The mixer no longer mixes the voice.
     /// The voice is on its way back to the [`MixerControl`], which drops the voice.
@@ -781,8 +789,18 @@ impl Voice {
             send_dulling: Dulling::OPEN,
             leaving: None,
             stopping: false,
+            paused: false,
             finished: false,
         }
+    }
+
+    /// Whether the voice waits in a block in which its bus runs as `flow` says: the voice does not move, and nobody hears it.
+    /// A voice waits on a frozen bus.
+    /// A voice that has not played any frame yet also waits on a bus that stops.
+    /// Its first frames would only be heard for a few milliseconds, as the bus goes down to silence.
+    /// So a sound that is started at the moment of a pause starts when the pause ends, from its first frame.
+    fn waits(&self, flow: Flow) -> bool {
+        flow == Flow::Frozen || (self.fresh && flow == Flow::Stopping)
     }
 }
 
@@ -912,6 +930,8 @@ pub struct MixerControl {
     /// The gain that each bus was given directly, when this gain is not 1.
     /// The parameters that are bound to the gain of the bus multiply this gain.
     bus_gains: HashMap<BusId, f32>,
+    /// The buses that were put on pause and that have not gone on since.
+    paused: HashSet<BusId>,
     /// The things that make sound in the world of the game (see `crate::emitter`).
     emitters: Emitters,
     /// The number of voices that the mixer mixed in its last block.
@@ -972,6 +992,7 @@ impl MixerControl {
             | (AudioCommand::SetVoicePitch(a, _), AudioCommand::SetVoicePitch(b, _)) => a == b,
             (AudioCommand::SetSoundLimit(a), AudioCommand::SetSoundLimit(b)) => a.key == b.key,
             (AudioCommand::SetBusGain(a, _), AudioCommand::SetBusGain(b, _))
+            | (AudioCommand::SetBusPaused(a, _), AudioCommand::SetBusPaused(b, _))
             | (AudioCommand::SetBusVoiceLimit(a, _), AudioCommand::SetBusVoiceLimit(b, _)) => {
                 a == b
             }
@@ -1054,6 +1075,7 @@ impl MixerControl {
         self.effects.remove_bus(slot);
         // Nothing drives a thing that no longer exists: not the gain of the bus, and not the settings of the effects that were removed with the bus.
         self.bus_gains.remove(&bus);
+        self.paused.remove(&bus);
         let effects = &self.effects;
         self.parameters.forget(|target| match target {
             Target::BusGain(gone) => *gone == bus,
@@ -1090,6 +1112,26 @@ impl MixerControl {
             // This gain is multiplied by the result of the parameters that are bound to the gain of the bus.
             self.refresh(Target::BusGain(bus));
         }
+    }
+
+    /// Puts a bus on pause, or lets the bus go on.
+    /// On pause, the bus stops: its voices, its effects and the buses that play into it stay as they are, and they continue from there when the bus goes on.
+    /// If the bus no longer exists, nothing is set.
+    pub fn set_bus_paused(&mut self, bus: BusId, paused: bool) {
+        if let Ok(slot) = self.buses.slot(bus) {
+            if paused {
+                self.paused.insert(bus);
+            } else {
+                self.paused.remove(&bus);
+            }
+            self.queue(AudioCommand::SetBusPaused(slot, paused));
+        }
+    }
+
+    /// Whether `bus` itself was put on pause, and has not gone on since.
+    /// The answer is `false` for a bus that is only held by a pause on a bus that it plays through, and for a bus that no longer exists.
+    pub fn is_bus_paused(&self, bus: BusId) -> bool {
+        self.paused.contains(&bus)
     }
 
     /// Limits how many of the voices that play into `bus`, directly or through other buses, are heard at the same time.
@@ -1800,6 +1842,22 @@ impl Output<'_> {
     }
 }
 
+/// Adds the stereo frames `raw` to `output`, one for one, through `gate`.
+/// `first` is the place in the block of the first of these frames.
+/// The gate knows how much passes at each frame of the block.
+fn add_through(output: &mut Output, raw: &[f32], gate: Gate, first: usize) {
+    if gate.is_open() {
+        for (frame, pair) in raw.chunks_exact(2).enumerate() {
+            output.add(frame, (pair[0], pair[1]));
+        }
+    } else {
+        for (frame, pair) in raw.chunks_exact(2).enumerate() {
+            let level = gate.at(first + frame);
+            output.add(frame, (pair[0] * level, pair[1] * level));
+        }
+    }
+}
+
 /// The slowest and the fastest speed at which a voice can be played: three octaves down and three octaves up.
 /// A pitch outside this range is brought inside the range.
 /// A pitch that is not a number counts as 1.
@@ -2227,6 +2285,7 @@ impl Mixer {
             instances: HashMap::new(),
             parameters: Parameters::new(),
             bus_gains: HashMap::new(),
+            paused: HashSet::new(),
             emitters: Emitters::new(),
             heard,
             meters,
@@ -2327,9 +2386,15 @@ impl Mixer {
                 self.start(Voice::new(id, Source::Stream(reader), start));
             }
             AudioCommand::FadeOut(id, seconds) => {
+                // On a bus that is held, time does not pass, so a fade would only start when the bus goes on.
+                // Nobody hears the voice until then, so the voice has nothing to fade out: it stops.
+                let held = self
+                    .voice_mut(id)
+                    .map(|v| v.bus)
+                    .is_some_and(|bus| self.buses.is_held(bus));
                 if let Some(v) = self.voice_mut(id) {
                     // If the fade has no time, or if there is no level to bring down, this is a stop like any other stop.
-                    if !v.fade.out_over(seconds) {
+                    if held || !v.fade.out_over(seconds) {
                         v.stopping = true;
                     }
                 }
@@ -2438,6 +2503,7 @@ impl Mixer {
                 }
             }
             AudioCommand::SetBusGain(slot, gain) => self.buses.set_gain(slot, gain),
+            AudioCommand::SetBusPaused(slot, paused) => self.buses.set_paused(slot, paused),
             AudioCommand::SetBusOutput { slot, output } => self.buses.set_output(slot, output),
             AudioCommand::SetBusSend { from, to, gain } => self.buses.set_send(from, to, gain),
             AudioCommand::RemoveBusSend { from, to } => self.buses.remove_send(from, to),
@@ -2643,6 +2709,8 @@ impl Mixer {
         }
         let declick = ((device_sample_rate as f64 * DECLICK_SECONDS) as usize).clamp(1, frames);
         let pitch_glide = (device_sample_rate as f64 * PITCH_GLIDE_SECONDS) as u32;
+        // Find out which buses run in this block, and which buses a pause holds.
+        self.buses.settle_flows();
 
         // Work out the level at which each voice would be heard.
         // The voices that would be heard at all are the candidates...
@@ -2654,6 +2722,14 @@ impl Mixer {
                 // Either the return queue was full and the voice stayed here, or the voice ended in the middle of this buffer.
                 continue;
             }
+            // A voice that waits stays exactly as it is, and it is not a candidate.
+            // A voice that has not started yet stays a voice that has not started yet, so the second pass over the voices also finds that it waits.
+            let flow = self.buses.flow(voice.bus);
+            if voice.waits(flow) {
+                continue;
+            }
+            // On a bus that stops, the voice only moves through the first frames of the block.
+            let span = flow.span(frames, declick);
             // The pitch at which the voice is heard is its own pitch and, if the voice has a position, the change that movement makes to the pitch.
             // The voice glides to a new pitch, from the pitch that it has now on its way to the previous pitch.
             // But a voice starts directly at its pitch.
@@ -2675,8 +2751,8 @@ impl Mixer {
             let attenuation = voice.attenuation.as_ref().unwrap_or(&self.attenuation);
             // How much the voice is hidden and how much the voice is obstructed.
             // The voice reaches each of these two values in its own time.
-            let hiding = voice.hidden.advance(frames, device_sample_rate);
-            let obstructing = voice.obstructed.advance(frames, device_sample_rate);
+            let hiding = voice.hidden.advance(span, device_sample_rate);
+            let obstructing = voice.obstructed.advance(span, device_sample_rate);
             voice.hiding = hiding.unwrap_or(0).max(obstructing.unwrap_or(0));
             // Distance removes the highest frequencies of the voice, if the attenuation of the voice asks for this.
             // Being hidden removes more in addition.
@@ -2725,7 +2801,7 @@ impl Mixer {
             // A voice that is fading counts with its loudest level in the block.
             // So a voice that fades out is heard down to its last frame.
             // A voice that fades in is heard from its first frame.
-            let later = voice.fade.after(frames, device_sample_rate);
+            let later = voice.fade.after(span, device_sample_rate);
             let faded = voice.fade.gain().max(later.gain());
             // The voice counts with the loudest level at which it is heard anywhere: directly, or through what it sends.
             // A voice that is fully obstructed may be heard only through its room.
@@ -2775,19 +2851,39 @@ impl Mixer {
                 self.tally[slot].0 += 1;
                 self.streams += matches!(voice.source, Source::Stream(_)) as u32;
             }
+            let flow = self.buses.flow(voice.bus);
+            if voice.waits(flow) {
+                // Nothing of the voice moves: not its playhead, not its fade, not its gains.
+                // A stream is not read, so its feeder fills its buffer and then waits.
+                // A voice that was asked to stop has nothing to fade out, because nobody hears it.
+                voice.finished = voice.stopping;
+                voice.paused = true;
+                continue;
+            }
+            if std::mem::take(&mut voice.paused) && flow != Flow::Starting {
+                // The voice was frozen, and now it plays into a bus that does not come back from a pause.
+                // This happens when the bus of the voice was removed while the bus was frozen.
+                // No bus brings the voice up from silence, so the voice does this itself.
+                voice.settled_gains = Some((0.0, 0.0));
+                voice.send_settled = Some((0.0, 0.0));
+                voice.leaving = None;
+            }
+            // On a bus that stops, the voice only moves through the first frames of the block.
+            // The bus brings these frames down to silence (see `crate::bus`), so the voice does not have to.
+            let span = flow.span(frames, declick);
             if !voice.admitted && !voice.heard {
                 // The voice is virtual: it is not heard now, and it has nothing left to fade out.
                 // The voice moves forward through its sound and is not mixed.
                 // But if the voice was asked to stop, or has faded out, there is nothing to wait for.
                 // A fade continues on a voice that is not heard as it would on a voice that is heard.
-                voice.fade.advance(frames, device_sample_rate);
+                voice.fade.advance(span, device_sample_rate);
                 voice.finished = voice.stopping
                     || voice.fade.over()
                     || skip(
                         &mut voice.source,
                         &mut voice.playhead,
                         &mut voice.speed,
-                        frames,
+                        span,
                         &self.kernel,
                         device_sample_rate,
                     );
@@ -2811,23 +2907,23 @@ impl Mixer {
             let piece = if voice.fade.fading() && !voice.stopping {
                 declick
             } else {
-                frames
+                span
             };
             // A voice that distance dulls is first mixed alone, as it is recorded, and is dulled there.
             // Then the mixer adds the voice to its bus with the gains of the voice.
             // The mixer does the same for a voice that sends to a second bus in addition to its own bus.
             // The mixer adds that voice to both buses, to each bus with the gains for that bus and with the dulling for that bus.
             let dulled = !voice.dulling.idle();
-            let pace_step = (voice.dulling.target - voice.dulling.pace) / frames as f32;
+            let pace_step = (voice.dulling.target - voice.dulling.pace) / span as f32;
             let send = voice.send;
             let send_dulled = send.is_some() && !voice.send_dulling.idle();
             let send_pace_step =
-                (voice.send_dulling.target - voice.send_dulling.pace) / frames as f32;
+                (voice.send_dulling.target - voice.send_dulling.pace) / span as f32;
             let alone = dulled || send.is_some() || voice.leaving.is_some();
             let mut ended = false;
             let mut done = 0;
-            while done < frames {
-                let length = piece.min(frames - done);
+            while done < span {
+                let length = piece.min(span - done);
                 let range = done * 2..(done + length) * 2;
                 let short = declick.min(length);
                 // A voice that is becoming hidden, or is becoming not hidden again, reaches its gains over the number of frames that this change takes.
@@ -2897,36 +2993,37 @@ impl Mixer {
                         }
                     }
                     // Add the voice to the bus that it has just stopped sending to, with a glide down to silence.
+                    // That bus may not run as the bus of the voice runs, so the sound goes through a gate (see `crate::bus`).
                     if let Some((left, gains)) = voice.leaving.take() {
-                        if let Some(bus) = self.buses.send_input(left, frames) {
+                        let gate = self.buses.gate(flow, left, declick);
+                        let bus = self.buses.send_input(left, frames);
+                        if let Some(bus) = bus.filter(|_| !gate.is_shut()) {
                             let mut output = Output {
                                 out: &mut bus[range.clone()],
                                 from: gains,
                                 to: (0.0, 0.0),
                                 glide: short,
                             };
-                            for (frame, plain) in raw.chunks_exact(2).enumerate() {
-                                output.add(frame, (plain[0], plain[1]));
-                            }
+                            add_through(&mut output, raw, gate, done);
                         }
                     }
-                    // Add the voice also to the bus that it sends to, with the dulling for that path.
+                    // Add the voice also to the bus that it sends to, with the dulling for that path, and through a gate too.
                     if let Some(send) = send {
                         let to = faded(voice.send_target);
                         let from = voice.send_settled.replace(to).unwrap_or(to);
                         if send_dulled {
                             voice.send_dulling.run(raw, send_pace_step);
                         }
-                        if let Some(bus) = self.buses.send_input(send.slot, frames) {
+                        let gate = self.buses.gate(flow, send.slot, declick);
+                        let bus = self.buses.send_input(send.slot, frames);
+                        if let Some(bus) = bus.filter(|_| !gate.is_shut()) {
                             let mut output = Output {
                                 out: &mut bus[range],
                                 from,
                                 to,
                                 glide: glide_of(from, to),
                             };
-                            for (frame, sent) in raw.chunks_exact(2).enumerate() {
-                                output.add(frame, (sent[0], sent[1]));
-                            }
+                            add_through(&mut output, raw, gate, done);
                         }
                     }
                 } else {
@@ -9406,5 +9503,861 @@ mod tests {
         let kept = control.emitters.get(quiet).unwrap();
         assert_eq!((kept.obstruction, kept.send), (0.75, into_the_room));
         assert_eq!(control.pending_command_count(), 0);
+    }
+
+    /// How much of a bus that stops passes at `frame`, a frame of the block in which the bus stops, at 48 kHz.
+    /// The bus takes 240 frames to stop.
+    fn stopping(frame: usize) -> f32 {
+        1.0 - ((frame + 1) as f32 / 240.0).min(1.0)
+    }
+
+    /// How much of a bus that comes back passes at `frame`, a frame of the block in which the bus comes back.
+    fn starting(frame: usize) -> f32 {
+        ((frame + 1) as f32 / 240.0).min(1.0)
+    }
+
+    #[test]
+    fn a_voice_on_a_paused_bus_waits_at_its_frame_and_continues_from_it() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let on_world = Playback {
+            bus: world,
+            ..Playback::default()
+        };
+        let voice = play_with(&mut mixer, ramp_clip(4800), on_world);
+        let frame = |n: usize| n as f32 / 4800.0;
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(out.iter().enumerate().all(|(n, &s)| s == frame(n)));
+
+        // The bus takes five milliseconds to stop, which are 240 frames.
+        // The voice plays these 240 frames, and they go down to silence.
+        mixer.control.set_bus_paused(world, true);
+        assert!(mixer.control.is_bus_paused(world));
+        let out = mix_left(&mut mixer, 480, 48_000);
+        for (n, &heard) in out.iter().enumerate() {
+            let expected = if n < 240 {
+                frame(480 + n) * stopping(n)
+            } else {
+                0.0
+            };
+            assert_eq!(heard, expected, "frame {n}");
+        }
+
+        // Then nothing is heard, for as long as the pause lasts, and the voice is still there.
+        for _ in 0..20 {
+            assert!(mix_left(&mut mixer, 480, 48_000).iter().all(|&s| s == 0.0));
+        }
+        assert!(mixer.has_voice(voice));
+        assert_eq!(mixer.control.audible_voice_count(), 0);
+
+        // The voice continues from the frame after the last frame that it played, and no frame is lost.
+        mixer.control.set_bus_paused(world, false);
+        assert!(!mixer.control.is_bus_paused(world));
+        let out = mix_left(&mut mixer, 480, 48_000);
+        for (n, &heard) in out.iter().enumerate() {
+            assert_eq!(heard, frame(720 + n) * starting(n), "frame {n}");
+        }
+        assert_eq!(mixer.control.audible_voice_count(), 1);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(out.iter().enumerate().all(|(n, &s)| s == frame(1200 + n)));
+    }
+
+    #[test]
+    fn a_paused_bus_does_not_hold_the_other_buses() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let menu = mixer.control.create_bus(BusId::MASTER).unwrap();
+        play_constant(&mut mixer, 0.5, world);
+        play_constant(&mut mixer, 0.25, menu);
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.75; 480]);
+
+        // The sound goes down to what the other bus plays, with no jump.
+        mixer.control.set_bus_paused(world, true);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(0.75, &out) < 0.003);
+        assert!(out[239..].iter().all(|&s| s == 0.25));
+        assert_eq!(mix_left(&mut mixer, 9600, 48_000), [0.25; 9600]);
+        assert!(!mixer.control.is_bus_paused(menu));
+        assert!(!mixer.control.is_bus_paused(BusId::MASTER));
+
+        // And the sound comes back with no jump.
+        mixer.control.set_bus_paused(world, false);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(0.25, &out) < 0.003);
+        assert!(out[239..].iter().all(|&s| s == 0.75));
+    }
+
+    #[test]
+    fn a_pause_holds_the_buses_that_play_into_the_paused_bus() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let steps = mixer.control.create_bus(world).unwrap();
+        let on_steps = Playback {
+            bus: steps,
+            ..Playback::default()
+        };
+        play_with(&mut mixer, ramp_clip(48_000), on_steps);
+        play_constant(&mut mixer, 0.25, BusId::MASTER);
+        let frame = |n: usize| n as f32 / 48_000.0;
+        mix_left(&mut mixer, 480, 48_000);
+
+        mixer.control.set_bus_paused(world, true);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(0.25 + frame(479), &out) < 0.003);
+        assert!(out[239..].iter().all(|&s| s == 0.25));
+        // Half way through the stop, half of the inner bus passes into the outer bus, which also stops, and half of the outer bus passes into the master.
+        assert_eq!(out[119], 0.25 + frame(480 + 119) * 0.125);
+        // The program did not put the inner bus on pause itself.
+        assert!(!mixer.control.is_bus_paused(steps));
+
+        // The inner bus is put on pause too, and then the pause of the outer bus ends: the inner bus is still held.
+        mixer.control.set_bus_paused(steps, true);
+        mixer.control.set_bus_paused(world, false);
+        assert_eq!(mix_left(&mut mixer, 960, 48_000), [0.25; 960]);
+
+        // The voice played 480 frames, and then 240 frames more while its bus stopped.
+        mixer.control.set_bus_paused(steps, false);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(0.25, &out) < 0.003);
+        assert_eq!(out[240], 0.25 + frame(720 + 240));
+    }
+
+    #[test]
+    fn the_master_can_be_paused() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        play_constant(&mut mixer, 0.5, world);
+        play_constant(&mut mixer, 0.25, BusId::MASTER);
+        // A device with one channel, and then a device with six channels.
+        for channels in [1, 6] {
+            let mut out = vec![0.0; 480 * channels];
+            mixer.fill_buffer(&mut out, channels as u16, 48_000);
+            assert!(out.iter().all(|&s| s == 0.75));
+
+            mixer.control.set_bus_paused(BusId::MASTER, true);
+            // The buffer is not empty when the mixer gets it.
+            out.fill(9.0);
+            mixer.fill_buffer(&mut out, channels as u16, 48_000);
+            let left: Vec<f32> = out.chunks(channels).map(|frame| frame[0]).collect();
+            // The bus under the master stops with the master, so its sound goes down faster at first, but still with no jump.
+            assert!(largest_step(0.75, &left) < 0.008);
+            assert!(out[239 * channels..].iter().all(|&s| s == 0.0));
+            out.fill(9.0);
+            mixer.fill_buffer(&mut out, channels as u16, 48_000);
+            assert!(out.iter().all(|&s| s == 0.0));
+            assert_eq!(mixer.active_voice_count(), 2);
+
+            mixer.control.set_bus_paused(BusId::MASTER, false);
+            mixer.fill_buffer(&mut out, channels as u16, 48_000);
+            let left: Vec<f32> = out.chunks(channels).map(|frame| frame[0]).collect();
+            assert!(largest_step(0.0, &left) < 0.008);
+            assert!(out[239 * channels..].iter().all(|&s| s == 0.75));
+        }
+    }
+
+    #[test]
+    fn a_pause_that_changes_nothing_is_not_heard() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        play_constant(&mut mixer, 0.5, world);
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.5; 480]);
+
+        // The end of a pause, for a bus that was not on pause.
+        mixer.control.set_bus_paused(world, false);
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.5; 480]);
+        // A pause that ends before the audio thread has seen it.
+        mixer.control.set_bus_paused(world, true);
+        mixer.control.set_bus_paused(world, false);
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.5; 480]);
+
+        // Two pauses are one pause, and one call ends it.
+        mixer.control.set_bus_paused(world, true);
+        mixer.control.set_bus_paused(world, true);
+        mix_left(&mut mixer, 480, 48_000);
+        mixer.control.set_bus_paused(world, true);
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.0; 480]);
+        mixer.control.set_bus_paused(world, false);
+        assert_eq!(mix_left(&mut mixer, 480, 48_000)[239..], [0.5; 241]);
+
+        // A bus that does not exist cannot be on pause.
+        let gone = mixer.control.create_bus(BusId::MASTER).unwrap();
+        mixer.control.set_bus_paused(gone, true);
+        assert!(mixer.control.is_bus_paused(gone));
+        mixer.control.remove_bus(gone).unwrap();
+        assert!(!mixer.control.is_bus_paused(gone));
+        let pending = mixer.control.pending_command_count();
+        mixer.control.set_bus_paused(gone, true);
+        assert!(!mixer.control.is_bus_paused(gone));
+        assert_eq!(mixer.control.pending_command_count(), pending);
+    }
+
+    #[test]
+    fn a_pause_that_ends_before_the_bus_has_stopped_loses_no_frame() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let on_world = Playback {
+            bus: world,
+            ..Playback::default()
+        };
+        play_with(&mut mixer, ramp_clip(4800), on_world);
+        let frame = |n: usize| n as f32 / 4800.0;
+        mix_left(&mut mixer, 240, 48_000);
+
+        mixer.control.set_bus_paused(world, true);
+        let out = mix_left(&mut mixer, 240, 48_000);
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(n, &s)| s == frame(240 + n) * stopping(n))
+        );
+        mixer.control.set_bus_paused(world, false);
+        let out = mix_left(&mut mixer, 240, 48_000);
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(n, &s)| s == frame(480 + n) * starting(n))
+        );
+    }
+
+    /// Mixes the same thing two times, in buffers of 240 frames, which is the time that a bus takes to stop.
+    /// `set_up` starts the same sounds each time, and returns the bus to put on pause.
+    /// The first time, there is no pause.
+    /// The second time, the bus is put on pause after eight buffers, for the time of twenty buffers.
+    /// Returns what the listener hears the first time, and what the listener hears the second time without the silence of the pause.
+    /// In the returned buffers, the pause starts at frame 1920 and ends at frame 2160.
+    fn with_and_without_a_pause(set_up: impl Fn(&mut TestMixer) -> BusId) -> (Vec<f32>, Vec<f32>) {
+        let mut plain = TestMixer::new();
+        set_up(&mut plain);
+        let straight: Vec<f32> = (0..40)
+            .flat_map(|_| mix_left(&mut plain, 240, 48_000))
+            .collect();
+
+        let mut mixer = TestMixer::new();
+        let bus = set_up(&mut mixer);
+        let mut paused = Vec::new();
+        for _ in 0..8 {
+            paused.extend(mix_left(&mut mixer, 240, 48_000));
+        }
+        mixer.control.set_bus_paused(bus, true);
+        paused.extend(mix_left(&mut mixer, 240, 48_000));
+        for _ in 0..20 {
+            assert!(mix_left(&mut mixer, 240, 48_000).iter().all(|&s| s == 0.0));
+        }
+        mixer.control.set_bus_paused(bus, false);
+        for _ in 0..31 {
+            paused.extend(mix_left(&mut mixer, 240, 48_000));
+        }
+        (straight, paused)
+    }
+
+    /// Checks that a sound that went through a pause is the sound that it is without the pause, with no frame lost.
+    /// The only difference is that the sound goes down to silence before the pause, and comes up from silence after the pause.
+    fn same_but_for_the_pause(straight: &[f32], paused: &[f32]) {
+        assert_eq!(straight.len(), paused.len());
+        assert!(straight[2400..].iter().any(|&s| s.abs() > 0.01));
+        for (n, (&plain, &heard)) in straight.iter().zip(paused).enumerate() {
+            let level = match n {
+                1920..2160 => stopping(n - 1920),
+                2160..2400 => starting(n - 2160),
+                _ => 1.0,
+            };
+            let expected = plain * level;
+            assert!(
+                (heard - expected).abs() < 1e-5,
+                "frame {n}: {heard}, not {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_voice_keeps_its_fade_its_pitch_and_its_place_through_a_pause() {
+        let (straight, paused) = with_and_without_a_pause(|mixer| {
+            let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+            // A sound at another sample rate, that loops, that is played higher, and that takes a long time to come in.
+            // The two sounds together stay under full scale: over full scale, the mixer cuts what the device gets.
+            let rising = Playback {
+                bus: world,
+                gain: 0.4,
+                looping: true,
+                pitch: 1.3,
+                fade_in: 0.15,
+                ..Playback::default()
+            };
+            play_with(mixer, sine_loop(7, 3000, 44_100), rising);
+            // A sound that has a place, and that goes out over a long time.
+            let leaving = Playback {
+                bus: world,
+                gain: 0.4,
+                looping: true,
+                position: VoicePosition::Spatial(Position::new(2.0, 1.0, 0.0)),
+                ..Playback::default()
+            };
+            let voice = play_with(mixer, sine_loop(5, 1000, 48_000), leaving);
+            mixer.control.fade_out(voice, 0.18);
+            world
+        });
+        same_but_for_the_pause(&straight, &paused);
+    }
+
+    #[test]
+    fn the_effects_of_a_paused_bus_keep_what_they_hold() {
+        // A short sound, and then only what the effects make of it.
+        let burst = || {
+            Arc::new(Clip {
+                samples: (0..600).map(|n| (n as f32 * 0.3).sin() * 0.5).collect(),
+                sample_rate: 48_000,
+                channels: 1,
+            })
+        };
+        let (straight, paused) = with_and_without_a_pause(|mixer| {
+            let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+            let echo = Delay {
+                time: 0.05,
+                feedback: 0.6,
+                ..Delay::default()
+            };
+            mixer
+                .control
+                .add_effect(world, echo.into(), 48_000)
+                .unwrap();
+            mixer
+                .control
+                .add_effect(world, Reverb::default().into(), 48_000)
+                .unwrap();
+            let on_world = Playback {
+                bus: world,
+                ..Playback::default()
+            };
+            play_with(mixer, burst(), on_world);
+            world
+        });
+        // The sound itself is over long before the pause: what comes back after the pause is echoes and reverberation.
+        same_but_for_the_pause(&straight, &paused);
+
+        // The effects did not run during the pause.
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let watch = Watch::default();
+        mixer
+            .control
+            .add_custom_effect(world, Box::new(watch.clone()))
+            .unwrap();
+        mix_left(&mut mixer, 480, 48_000);
+        mixer.control.set_bus_paused(world, true);
+        mix_left(&mut mixer, 480, 48_000);
+        let blocks = watch.blocks.load(Ordering::Relaxed);
+        assert_eq!(blocks, 2);
+        mix_left(&mut mixer, 48_000, 48_000);
+        assert_eq!(watch.blocks.load(Ordering::Relaxed), blocks);
+        assert_eq!(watch.resets.load(Ordering::Relaxed), 0);
+        mixer.control.set_bus_paused(world, false);
+        mix_left(&mut mixer, 480, 48_000);
+        assert_eq!(watch.blocks.load(Ordering::Relaxed), blocks + 1);
+    }
+
+    #[test]
+    fn a_stream_on_a_paused_bus_is_not_read() {
+        let mut mixer = TestMixer::new();
+        let music = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let (writer, reader) = crate::stream::channel(48_000, 1);
+        let voice = VoiceId::new();
+        mixer.queue(AudioCommand::PlayStream {
+            id: voice,
+            reader,
+            position: VoicePosition::Fixed,
+            gain: 1.0,
+            bus: music,
+            priority: Priority::NORMAL,
+            pitch: 1.0,
+            sound: None,
+            fade_in: 0.0,
+            attenuation: None,
+            occlusion: 0.0,
+            obstruction: 0.0,
+            send: None,
+        });
+        let frame = |n: usize| (n % 1000) as f32 / 1000.0;
+        let ramp: Vec<f32> = (0..2000).map(frame).collect();
+        writer.write(&ramp);
+        writer.end();
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(out.iter().enumerate().all(|(n, &s)| s == frame(n)));
+
+        mixer.control.set_bus_paused(music, true);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(
+            out[..240]
+                .iter()
+                .enumerate()
+                .all(|(n, &s)| s == frame(480 + n) * stopping(n))
+        );
+        // The stream is long over by the clock, but the voice has not moved, so the voice is not finished.
+        for _ in 0..10 {
+            assert!(mix_left(&mut mixer, 480, 48_000).iter().all(|&s| s == 0.0));
+        }
+        assert!(mixer.has_voice(voice));
+
+        mixer.control.set_bus_paused(music, false);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(n, &s)| s == frame(720 + n) * starting(n))
+        );
+        let out = mix_left(&mut mixer, 1000, 48_000);
+        assert!(
+            out[..800]
+                .iter()
+                .enumerate()
+                .all(|(n, &s)| s == frame(1200 + n))
+        );
+        assert!(out[800..].iter().all(|&s| s == 0.0));
+        assert!(!mixer.has_voice(voice));
+    }
+
+    #[test]
+    fn a_voice_started_on_a_paused_bus_starts_when_the_pause_ends() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        mixer.control.set_bus_paused(world, true);
+        mix_left(&mut mixer, 480, 48_000);
+        mix_left(&mut mixer, 480, 48_000);
+
+        let on_world = Playback {
+            bus: world,
+            ..Playback::default()
+        };
+        let voice = play_with(&mut mixer, ramp_clip(4800), on_world);
+        for _ in 0..20 {
+            assert!(mix_left(&mut mixer, 480, 48_000).iter().all(|&s| s == 0.0));
+        }
+        assert!(mixer.has_voice(voice));
+
+        // The voice starts at its first frame.
+        mixer.control.set_bus_paused(world, false);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        for (n, &heard) in out.iter().enumerate() {
+            assert_eq!(heard, n as f32 / 4800.0 * starting(n), "frame {n}");
+        }
+
+        // The same is true on a bus that is made during the pause, under the paused bus.
+        mixer.control.set_bus_paused(world, true);
+        mix_left(&mut mixer, 480, 48_000);
+        let steps = mixer.control.create_bus(world).unwrap();
+        let on_steps = Playback {
+            bus: steps,
+            ..Playback::default()
+        };
+        play_with(&mut mixer, ramp_clip(4800), on_steps);
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.0; 480]);
+        mixer.control.set_bus_paused(world, false);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        // The first voice is at frame 720, and the new voice is at its first frame.
+        for (n, &heard) in out.iter().enumerate().skip(240) {
+            assert_eq!(
+                heard,
+                (720 + n) as f32 / 4800.0 + n as f32 / 4800.0,
+                "frame {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_voice_started_at_the_moment_of_a_pause_waits_from_its_first_frame() {
+        // The pause and the new sound reach the audio thread in the same buffer: the pause first, or the sound first.
+        for pause_first in [true, false] {
+            let mut mixer = TestMixer::new();
+            let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+            let on_world = Playback {
+                bus: world,
+                ..Playback::default()
+            };
+            play_constant(&mut mixer, 0.5, world);
+            assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.5; 480]);
+
+            if pause_first {
+                mixer.control.set_bus_paused(world, true);
+            }
+            let late = play_with(&mut mixer, ramp_clip(4800), on_world);
+            if !pause_first {
+                mixer.control.set_bus_paused(world, true);
+            }
+            // Only the sound that was already there is heard while the bus stops.
+            let out = mix_left(&mut mixer, 480, 48_000);
+            for (n, &heard) in out.iter().enumerate() {
+                assert_eq!(heard, 0.5 * stopping(n), "frame {n}");
+            }
+            assert_eq!(mix_left(&mut mixer, 4800, 48_000), [0.0; 4800]);
+            assert!(mixer.has_voice(late));
+
+            // The new sound starts at its first frame when the pause ends.
+            mixer.control.set_bus_paused(world, false);
+            let out = mix_left(&mut mixer, 480, 48_000);
+            for (n, &heard) in out.iter().enumerate() {
+                let expected = (0.5 + n as f32 / 4800.0) * starting(n);
+                assert_eq!(heard, expected, "frame {n}");
+            }
+        }
+
+        // Such a sound that is stopped before the pause ends is never heard.
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        mix_left(&mut mixer, 480, 48_000);
+        mixer.control.set_bus_paused(world, true);
+        let late = play_constant(&mut mixer, 0.5, world);
+        mixer.queue(AudioCommand::Stop(late));
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.0; 480]);
+        assert!(!mixer.has_voice(late));
+    }
+
+    #[test]
+    fn a_voice_that_is_stopped_on_a_paused_bus_ends_at_once() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let stopped = play_constant(&mut mixer, 0.5, world);
+        let faded = play_constant(&mut mixer, 0.5, world);
+        let already_fading = play_constant(&mut mixer, 0.5, world);
+        let kept = play_constant(&mut mixer, 0.5, world);
+        mixer.control.fade_out(already_fading, 0.1);
+        mix_left(&mut mixer, 480, 48_000);
+        mixer.control.set_bus_paused(world, true);
+        mix_left(&mut mixer, 480, 48_000);
+        mix_left(&mut mixer, 480, 48_000);
+        assert_eq!(mixer.active_voice_count(), 4);
+
+        // Nobody hears these voices, so there is nothing to fade.
+        mixer.queue(AudioCommand::Stop(stopped));
+        mixer.control.fade_out(faded, 10.0);
+        assert!(mix_left(&mut mixer, 480, 48_000).iter().all(|&s| s == 0.0));
+        assert!(!mixer.has_voice(stopped));
+        assert!(!mixer.has_voice(faded));
+        // A fade that started before the pause waits like everything else.
+        mix_left(&mut mixer, 48_000, 48_000);
+        assert!(mixer.has_voice(already_fading));
+        assert!(mixer.has_voice(kept));
+
+        // The fade continues after the pause: the voice has played 720 frames of the 4800 frames of its fade.
+        mixer.control.set_bus_paused(world, false);
+        let out = mix_left(&mut mixer, 3600, 48_000);
+        assert!(largest_step(0.0, &out) < 0.006);
+        assert!(out[3599] > 0.5, "{}", out[3599]);
+        assert!(mixer.has_voice(already_fading));
+        let out = mix_left(&mut mixer, 960, 48_000);
+        assert_eq!(out[959], 0.5);
+        assert!(!mixer.has_voice(already_fading));
+        assert!(mixer.has_voice(kept));
+
+        // The same is true when the pause and the fade out reach the audio thread together.
+        let late = play_constant(&mut mixer, 0.25, world);
+        mix_left(&mut mixer, 480, 48_000);
+        mixer.control.set_bus_paused(world, true);
+        mixer.control.fade_out(late, 10.0);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(0.75, &out) < 0.005);
+        assert!(out[239..].iter().all(|&s| s == 0.0));
+        assert!(!mixer.has_voice(late));
+    }
+
+    #[test]
+    fn a_paused_voice_takes_no_room_among_the_voices_that_are_heard() {
+        let mut mixer = TestMixer::new();
+        mixer.control.set_bus_voice_limit(BusId::MASTER, Some(1));
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let menu = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let on = |bus| Playback {
+            bus,
+            ..Playback::default()
+        };
+        play_level(&mut mixer, 0.5, on(world));
+        play_level(&mut mixer, 0.25, on(menu));
+        // Only the louder voice is heard.
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.5; 480]);
+
+        // On pause, the louder voice leaves its room to the other voice.
+        mixer.control.set_bus_paused(world, true);
+        mix_left(&mut mixer, 480, 48_000);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert_eq!(out[479], 0.25);
+        assert_eq!(mixer.control.audible_voice_count(), 1);
+        assert_eq!(mixer.active_voice_count(), 2);
+
+        // After the pause, the louder voice takes the room back.
+        mixer.control.set_bus_paused(world, false);
+        mix_left(&mut mixer, 480, 48_000);
+        assert_eq!(mix_left(&mut mixer, 480, 48_000)[479], 0.5);
+        assert_eq!(mixer.control.audible_voice_count(), 1);
+    }
+
+    #[test]
+    fn what_a_paused_bus_sends_and_what_is_sent_to_it_stops_with_it() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let room = mixer.control.create_bus(BusId::MASTER).unwrap();
+        // The bus sends half of itself to the room, and the voice also sends half of itself to the room.
+        mixer.control.set_bus_send(world, room, 0.5).unwrap();
+        let through_the_room = Playback {
+            looping: true,
+            ..sending(world, room)
+        };
+        play_with(
+            &mut mixer,
+            constant_clip(0.5, 1000, 48_000),
+            through_the_room,
+        );
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [1.0; 480]);
+
+        // The bus of the voice is on pause: nothing of the voice is heard, not even through the room.
+        mixer.control.set_bus_paused(world, true);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(1.0, &out) < 0.005);
+        assert!(out[239..].iter().all(|&s| s == 0.0));
+        mixer.control.set_bus_paused(world, false);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(0.0, &out) < 0.005);
+        assert!(out[239..].iter().all(|&s| s == 1.0));
+
+        // The room is on pause: the voice is heard directly, and what goes to the room is lost.
+        mixer.control.set_bus_paused(room, true);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(1.0, &out) < 0.005);
+        assert!(out[239..].iter().all(|&s| s == 0.5));
+        // Half way through the stop, half of what is sent passes into the room, and half of the room passes into the master.
+        assert_eq!(out[119], 0.625);
+        assert_eq!(mix_left(&mut mixer, 4800, 48_000), [0.5; 4800]);
+        mixer.control.set_bus_paused(room, false);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(0.5, &out) < 0.005);
+        assert!(out[239..].iter().all(|&s| s == 1.0));
+
+        // The two buses stop together, and the room comes back first: it comes back empty, and the rest comes back later.
+        mixer.control.set_bus_paused(world, true);
+        mixer.control.set_bus_paused(room, true);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(1.0, &out) < 0.009);
+        assert!(out[239..].iter().all(|&s| s == 0.0));
+        mixer.control.set_bus_paused(room, false);
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.0; 480]);
+        mixer.control.set_bus_paused(world, false);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(0.0, &out) < 0.005);
+        assert!(out[239..].iter().all(|&s| s == 1.0));
+    }
+
+    #[test]
+    fn a_voice_that_stops_sending_during_a_pause_does_not_jump_back_into_that_bus() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let room = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let through_the_room = Playback {
+            looping: true,
+            ..sending(world, room)
+        };
+        let voice = play_with(
+            &mut mixer,
+            constant_clip(0.5, 1000, 48_000),
+            through_the_room,
+        );
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.75; 480]);
+        mixer.control.set_bus_paused(world, true);
+        mix_left(&mut mixer, 480, 48_000);
+        mix_left(&mut mixer, 480, 48_000);
+        mixer.queue(AudioCommand::SetVoiceSend(voice, None));
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.0; 480]);
+
+        // The voice leaves the room when its bus goes on, and the room does not get the voice at its old level first.
+        mixer.control.set_bus_paused(world, false);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(0.0, &out) < 0.004);
+        assert!(out[239..].iter().all(|&s| s == 0.5));
+    }
+
+    #[test]
+    fn what_changes_a_voice_over_time_waits_with_the_voice() {
+        // A voice that comes in over a tenth of a second, which is 4800 frames, and that sends half of itself to a room.
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let room = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let rising = Playback {
+            fade_in: 0.1,
+            ..sending(world, room)
+        };
+        play_level(&mut mixer, 0.5, rising);
+        mix_left(&mut mixer, 480, 48_000);
+        mixer.control.set_bus_paused(world, true);
+        mix_left(&mut mixer, 480, 48_000);
+        mix_left(&mut mixer, 4800, 48_000);
+        // After the pause, the voice continues to come in, directly and through the room, with no step back.
+        mixer.control.set_bus_paused(world, false);
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(0.0, &out) < 0.003);
+        assert!(out.windows(2).all(|pair| pair[1] >= pair[0]));
+        // The voice has now played 1200 frames of its fade, which is a quarter of the fade.
+        let quarter = (0.25 * std::f32::consts::FRAC_PI_2).sin();
+        assert!((out[479] - 0.75 * quarter).abs() < 1e-4, "{}", out[479]);
+
+        // A voice that nobody hears comes in over the same time, and its fade also waits.
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let silent = Playback {
+            bus: world,
+            fade_in: 0.1,
+            ..Playback::default()
+        };
+        let voice = play_level(&mut mixer, 0.0, silent);
+        mix_left(&mut mixer, 480, 48_000);
+        mixer.control.set_bus_paused(world, true);
+        mix_left(&mut mixer, 480, 48_000);
+        mix_left(&mut mixer, 4800, 48_000);
+        mixer.control.set_bus_paused(world, false);
+        mixer.queue(AudioCommand::SetVoiceGain(voice, 1.0));
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!((out[479] - quarter).abs() < 1e-4, "{}", out[479]);
+
+        // A voice that becomes hidden takes a tenth of a second to become fully hidden.
+        // The voice has 240 frames of that time before its bus is frozen, and the 4560 other frames after the pause.
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let voice = play_constant(&mut mixer, 0.5, world);
+        mix_left(&mut mixer, 480, 48_000);
+        mixer.queue(AudioCommand::SetVoiceOcclusion(voice, 1.0));
+        mixer.control.set_bus_paused(world, true);
+        mix_left(&mut mixer, 480, 48_000);
+        mix_left(&mut mixer, 4800, 48_000);
+        mixer.control.set_bus_paused(world, false);
+        let out = mix_left(&mut mixer, 4400, 48_000);
+        assert!(out[4399] < out[4350], "still on its way down");
+        let out = mix_left(&mut mixer, 960, 48_000);
+        assert_eq!(out[400], out[959], "fully hidden");
+        assert!(out[959] > 0.0 && out[959] < 0.5);
+    }
+
+    #[test]
+    fn a_voice_that_is_not_heard_does_not_move_on_a_paused_bus() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        // A voice at a gain of zero is not mixed: it only moves forward through its sound.
+        let silent = Playback {
+            bus: world,
+            gain: 0.0,
+            ..Playback::default()
+        };
+        let voice = play_with(&mut mixer, ramp_clip(4800), silent);
+        mix_left(&mut mixer, 480, 48_000);
+        mixer.control.set_bus_paused(world, true);
+        for _ in 0..10 {
+            assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.0; 480]);
+        }
+
+        // The voice moved 480 frames, and then the 240 frames that its bus took to stop.
+        mixer.control.set_bus_paused(world, false);
+        mixer.queue(AudioCommand::SetVoiceGain(voice, 1.0));
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(0.0, &out) < 0.003);
+        for (n, &heard) in out.iter().enumerate().skip(240) {
+            assert_eq!(heard, (720 + n) as f32 / 4800.0, "frame {n}");
+        }
+    }
+
+    #[test]
+    fn the_voices_of_a_paused_bus_that_is_removed_come_back_from_silence() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let steps = mixer.control.create_bus(world).unwrap();
+        play_constant(&mut mixer, 0.5, world);
+        play_constant(&mut mixer, 0.25, steps);
+        mix_left(&mut mixer, 480, 48_000);
+        mixer.control.set_bus_paused(world, true);
+        mix_left(&mut mixer, 480, 48_000);
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.0; 480]);
+
+        // The voice of the removed bus now plays into the master, and the inner bus too.
+        // Nothing holds them any more, and they are heard again with no jump.
+        mixer.control.remove_bus(world).unwrap();
+        assert!(!mixer.control.is_bus_paused(world));
+        let out = mix_left(&mut mixer, 480, 48_000);
+        assert!(largest_step(0.0, &out) < 0.004);
+        assert!(out[239..].iter().all(|&s| s == 0.75));
+
+        // A bus that takes the place of the removed bus is not on pause.
+        let newcomer = mixer.control.create_bus(BusId::MASTER).unwrap();
+        assert!(!mixer.control.is_bus_paused(newcomer));
+        play_constant(&mut mixer, 0.125, newcomer);
+        assert_eq!(mix_left(&mut mixer, 480, 48_000), [0.875; 480]);
+    }
+
+    #[test]
+    fn a_pause_costs_the_audio_thread_no_call_to_the_allocator() {
+        let mut mixer = TestMixer::new();
+        let world = mixer.control.create_bus(BusId::MASTER).unwrap();
+        let steps = mixer.control.create_bus(world).unwrap();
+        let room = mixer.control.create_bus(BusId::MASTER).unwrap();
+        mixer.control.set_bus_send(world, room, 0.5).unwrap();
+        mixer
+            .control
+            .add_effect(room, Reverb::default().into(), 48_000)
+            .unwrap();
+        mixer
+            .control
+            .add_effect(world, Delay::default().into(), 48_000)
+            .unwrap();
+        let moving = Playback {
+            looping: true,
+            position: VoicePosition::Spatial(Position::new(3.0, 0.0, 1.0)),
+            ..sending(steps, room)
+        };
+        let voices: Vec<VoiceId> = (0..8)
+            .map(|_| play_with(&mut mixer, sine_loop(3, 1000, 44_100), moving))
+            .collect();
+        let writer = play_stream(&mut mixer, 48_000, 2);
+        writer.write(&[0.25; 4000]);
+        let mut out = vec![0.0f32; 256 * 2];
+        mixer.mixer.fill_buffer(&mut out, 2, 48_000);
+
+        // Each step is a pause that starts or ends, with commands for the voices that wait.
+        for step in 0..12 {
+            mixer.control.set_bus_paused(world, step % 2 == 0);
+            mixer.control.set_bus_paused(BusId::MASTER, step % 3 == 0);
+            mixer.queue(AudioCommand::SetVoiceGain(voices[0], 0.5));
+            mixer.queue(AudioCommand::SetVoiceSend(voices[1], None));
+            mixer.queue(AudioCommand::FadeOut(voices[2 + step % 6], 0.5));
+            let calls = crate::alloc_count::allocator_calls(|| {
+                for _ in 0..3 {
+                    mixer.mixer.fill_buffer(&mut out, 2, 48_000);
+                }
+            });
+            assert_eq!(calls, 0, "step {step}");
+        }
+        mixer.control.set_bus_paused(world, false);
+        mixer.control.set_bus_paused(BusId::MASTER, false);
+        mixer.mixer.fill_buffer(&mut out, 2, 48_000);
+        mixer.mixer.fill_buffer(&mut out, 2, 48_000);
+        assert!(out.iter().any(|&s| s != 0.0));
+    }
+
+    #[test]
+    fn a_detached_control_remembers_the_pauses_and_sends_nothing() {
+        let (_, mut control) = Mixer::new();
+        control.detach();
+        let world = control.create_bus(BusId::MASTER).unwrap();
+        control.set_bus_paused(world, true);
+        assert!(control.is_bus_paused(world));
+        control.set_bus_paused(world, false);
+        assert!(!control.is_bus_paused(world));
+        assert_eq!(control.pending_command_count(), 0);
+    }
+
+    #[test]
+    fn behind_a_mixer_that_stopped_the_pauses_of_a_bus_pile_up_no_further_than_one() {
+        let (_mixer, mut control) = Mixer::new();
+        let world = control.create_bus(BusId::MASTER).unwrap();
+        // Fill the queue, so that what follows is kept back.
+        for _ in 0..COMMAND_QUEUE {
+            control.queue(AudioCommand::Stop(VoiceId::new()));
+        }
+        let before = control.pending_command_count();
+        for n in 0..100 {
+            control.set_bus_paused(world, n % 2 == 0);
+        }
+        assert_eq!(control.pending_command_count(), before + 1);
     }
 }
