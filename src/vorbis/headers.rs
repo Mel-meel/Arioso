@@ -10,6 +10,7 @@
 
 use super::bitreader::BitReader;
 use crate::error::AudioError;
+use crate::reader::LOWEST_FILE_SAMPLE_RATE;
 
 const VORBIS_MAGIC: &[u8; 6] = b"vorbis";
 
@@ -58,9 +59,9 @@ pub fn parse_identification(packet: &[u8]) -> Result<IdentificationHeader, Audio
         return Err(AudioError::MalformedVorbisHeader("audio_channels is zero"));
     }
     let sample_rate = r.read(32)?;
-    if sample_rate == 0 {
+    if sample_rate < LOWEST_FILE_SAMPLE_RATE {
         return Err(AudioError::MalformedVorbisHeader(
-            "audio_sample_rate is zero",
+            "audio_sample_rate is too low for a recording",
         ));
     }
     let _bitrate_maximum = r.read(32)?;
@@ -95,9 +96,9 @@ pub fn parse_identification(packet: &[u8]) -> Result<IdentificationHeader, Audio
 }
 
 fn read_u32_le(packet: &[u8], pos: &mut usize) -> Result<u32, AudioError> {
-    let end = pos.checked_add(4).ok_or(
-        AudioError::MalformedVorbisHeader("comment header length overflow"),
-    )?;
+    let end = pos.checked_add(4).ok_or(AudioError::MalformedVorbisHeader(
+        "comment header length overflow",
+    ))?;
     let bytes: [u8; 4] = packet
         .get(*pos..end)
         .ok_or(AudioError::MalformedVorbisHeader(
@@ -111,12 +112,13 @@ fn read_u32_le(packet: &[u8], pos: &mut usize) -> Result<u32, AudioError> {
 }
 
 fn skip_bytes(packet: &[u8], pos: &mut usize, len: u32) -> Result<(), AudioError> {
-    let len = usize::try_from(len).map_err(|_| {
-        AudioError::MalformedVorbisHeader("comment field length is too large")
-    })?;
-    let end = pos.checked_add(len).ok_or(
-        AudioError::MalformedVorbisHeader("comment header length overflow"),
-    )?;
+    let len = usize::try_from(len)
+        .map_err(|_| AudioError::MalformedVorbisHeader("comment field length is too large"))?;
+    let end = pos
+        .checked_add(len)
+        .ok_or(AudioError::MalformedVorbisHeader(
+            "comment header length overflow",
+        ))?;
     if end > packet.len() {
         return Err(AudioError::MalformedVorbisHeader(
             "truncated comment header",
@@ -156,9 +158,9 @@ pub fn validate_comment_header(packet: &[u8]) -> Result<(), AudioError> {
         skip_bytes(packet, &mut pos, comment_len)?;
     }
     // The framing bit is the low bit of the next byte.
-    let framing_byte = *packet.get(pos).ok_or(
-        AudioError::MalformedVorbisHeader("truncated comment header"),
-    )?;
+    let framing_byte = *packet.get(pos).ok_or(AudioError::MalformedVorbisHeader(
+        "truncated comment header",
+    ))?;
     if framing_byte & 1 == 0 {
         return Err(AudioError::MalformedVorbisHeader(
             "comment header framing bit is not set",
@@ -234,6 +236,14 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_rate_that_no_recording_has() {
+        for (rate, accepted) in [(0, false), (1, false), (999, false), (1000, true)] {
+            let packet = build_identification_packet(1, rate, 8, 11, true);
+            assert_eq!(parse_identification(&packet).is_ok(), accepted, "{rate} Hz");
+        }
+    }
+
+    #[test]
     fn rejects_zero_channels() {
         let packet = build_identification_packet(0, 44_100, 8, 11, true);
         let err = parse_identification(&packet).unwrap_err();
@@ -272,6 +282,5 @@ mod tests {
         // The framing bit.
         packet.push(1);
         validate_comment_header(&packet).expect("should validate");
-  }
-
+    }
 }

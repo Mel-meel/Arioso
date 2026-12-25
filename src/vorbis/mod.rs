@@ -107,8 +107,14 @@ impl SetupHeader {
 
         let codebook_count = r.read(8)? as usize + 1;
         let mut codebooks = Vec::with_capacity(codebook_count);
+        let mut values = 0;
         for _ in 0..codebook_count {
-            codebooks.push(Codebook::parse(&mut r)?);
+            let codebook = Codebook::parse(&mut r)?;
+            values += codebook.values;
+            if values > codebook::MAX_CODEBOOK_VALUES {
+                return Err(AudioError::MalformedVorbisHeader(codebook::TOO_MANY_VALUES));
+            }
+            codebooks.push(codebook);
         }
 
         // This is the "time domain transform" section.
@@ -555,8 +561,12 @@ impl Overlap {
             }
         }
         self.emitted += wanted as u64;
-        for channel in &mut self.pending {
-            channel.drain(..completed);
+        // The next block needs only the second half of this block.
+        // The window of a damaged block can say that the next block is long when it is not, and the end of the block then goes on under two blocks.
+        // Such an end is dropped here, so each frame depends on two blocks only, wherever the decoder started.
+        for (pending, pcm) in self.pending.iter_mut().zip(&block.pcm) {
+            pending.clear();
+            pending.extend_from_slice(&pcm[n / 2..]);
         }
     }
 }
@@ -666,6 +676,43 @@ impl Decoder {
         Ok(Some(frames))
     }
 
+    /// Goes to the last place from which `frame` can be decoded, and returns the frame that [`Decoder::next_frames`] then starts with.
+    /// This frame is at most half a long block before `frame`.
+    /// If `frame` is past the end of the stream, the decoder goes to the end and returns the length of the stream.
+    ///
+    /// The frames are exactly the frames that the decoder gives there when it decodes from the start.
+    /// Nothing is decoded here: the function reads only the first bits of each packet, which say how long its block is.
+    pub fn seek(&mut self, frame: u64) -> u64 {
+        self.overlap.reset();
+        let total = self.total_frames.unwrap_or(u64::MAX);
+        // The packet and the size of the last block, and the first frame that this block does not complete.
+        let mut previous: Option<(usize, usize)> = None;
+        let mut completed = 0u64;
+        for (index, packet) in self.packets.iter().enumerate().skip(3) {
+            let Headers {
+                id, setup, windows, ..
+            } = &*self.headers;
+            let header = read_block_header(&mut BitReader::new(packet), id, setup, windows);
+            let Ok(Some(BlockHeader { n, .. })) = header else {
+                // A packet that carries no block completes nothing.
+                continue;
+            };
+            if let Some((before, previous_n)) = previous {
+                let next = completed + (previous_n / 4 + n / 4) as u64;
+                if frame < next.min(total) {
+                    // This block completes `frame`, with the second half of the block before it.
+                    self.next_packet = before;
+                    self.overlap.emitted = completed;
+                    return completed;
+                }
+                completed = next;
+            }
+            previous = Some((index, n));
+        }
+        self.next_packet = self.packets.len();
+        completed.min(total)
+    }
+
     /// Returns to the start of the stream, to decode the stream again.
     pub fn rewind(&mut self) {
         self.next_packet = 3;
@@ -709,6 +756,108 @@ mod tests {
         assert_eq!(
             err,
             AudioError::MalformedVorbisHeader("fewer than the 3 required header packets")
+        );
+    }
+
+    #[test]
+    fn a_decoder_goes_to_a_place_and_gives_the_same_frames_from_there() {
+        let all = |decoder: &mut Decoder| {
+            let mut samples = Vec::new();
+            while let Some(frames) = decoder.next_frames().unwrap() {
+                samples.extend(frames);
+            }
+            samples
+        };
+        for file in [
+            &include_bytes!("../../tests/fixtures/mono_8k_libvorbis_q2.ogg")[..],
+            include_bytes!("../../tests/fixtures/stereo_22k_libvorbis_q4.ogg"),
+            include_bytes!("../../tests/fixtures/stereo_44k_ffmpeg_native.ogg"),
+            include_bytes!("../../tests/fixtures/surround_51_libvorbis_q3.ogg"),
+        ] {
+            let mut decoder = crate::open_ogg_vorbis(file).unwrap();
+            let channels = usize::from(decoder.channels());
+            let half_block = u64::from(decoder.headers.id.blocksize_1 / 2);
+            let whole = all(&mut decoder);
+            let frames = (whole.len() / channels) as u64;
+            assert_eq!(decoder.frame_count(), Some(frames));
+            for frame in (0..frames).step_by(61).chain([1, frames - 1]) {
+                let from = decoder.seek(frame);
+                assert!(
+                    from <= frame && frame - from < half_block,
+                    "{from}, {frame}"
+                );
+                let rest = all(&mut decoder);
+                assert!(rest == whole[from as usize * channels..], "from {frame}");
+            }
+            // Past the end, there is nothing left, and the decoder can still go back.
+            for past in [frames, frames + 1, u64::MAX] {
+                assert_eq!(decoder.seek(past), frames);
+                assert_eq!(decoder.next_frames().unwrap(), None);
+            }
+            assert_eq!(decoder.seek(0), 0);
+            assert!(all(&mut decoder) == whole);
+        }
+    }
+
+    #[test]
+    fn a_decoder_goes_to_the_same_frames_in_a_damaged_stream_too() {
+        for file in [
+            &include_bytes!("../../tests/fixtures/stereo_22k_libvorbis_q4.ogg")[..],
+            include_bytes!("../../tests/fixtures/surround_51_libvorbis_q3.ogg"),
+        ] {
+            let sound = crate::open_ogg_vorbis(file).unwrap();
+            // The first bits of a packet say the size of its block and of its neighbours, so these bits are the ones that matter.
+            for (packet, bit) in (3..sound.packets.len().min(12))
+                .flat_map(|packet| (0..4).map(move |bit| (packet, bit)))
+            {
+                let mut packets = (*sound.packets).clone();
+                packets[packet][0] ^= 1 << bit;
+                let open = || Decoder::new(packets.clone(), sound.total_frames).unwrap();
+                // The frames up to the end, or up to the first packet that cannot be read.
+                let all = |decoder: &mut Decoder| {
+                    let mut samples = Vec::new();
+                    while let Ok(Some(frames)) = decoder.next_frames() {
+                        samples.extend(frames);
+                    }
+                    samples
+                };
+                let whole = all(&mut open());
+                let channels = usize::from(sound.channels());
+                for frame in (0..(whole.len() / channels) as u64).step_by(397) {
+                    let mut decoder = open();
+                    let from = decoder.seek(frame) as usize * channels;
+                    let rest = all(&mut decoder);
+                    assert!(rest == whole[from..], "packet {packet}, bit {bit}, {frame}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_header_cannot_name_a_huge_number_of_codebooks() {
+        use super::bitreader::{BitWriter, ilog};
+        // Each codebook is small enough alone.
+        let entries: u32 = 1 << 19;
+        let mut w = BitWriter::new();
+        w.write(5, 8);
+        for byte in b"vorbis" {
+            w.write(u32::from(*byte), 8);
+        }
+        w.write(255, 8);
+        for _ in 0..256 {
+            w.write(0x0056_4342, 24);
+            w.write(1, 16);
+            w.write(entries, 24);
+            w.write(1, 1);
+            w.write(23, 5);
+            w.write(entries, ilog(entries));
+            w.write(0, 4);
+        }
+        let header = w.finish();
+        assert!(header.len() < 4000);
+        assert_eq!(
+            SetupHeader::parse(&header, 1).err(),
+            Some(AudioError::MalformedVorbisHeader(codebook::TOO_MANY_VALUES))
         );
     }
 }

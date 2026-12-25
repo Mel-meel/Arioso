@@ -21,12 +21,14 @@
 //! If the feeder falls behind, the voice plays silence, and then continues from the place where it stopped.
 //! Nothing is skipped.
 
+use std::cell::Cell;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use crate::cue::{LoopRegion, frame_at};
 use crate::downmix::{Gains, fold, stereo_gains};
 use crate::error::AudioError;
 use crate::resample::StreamResampler;
@@ -60,6 +62,17 @@ pub trait FrameSource: Send + 'static {
     /// Goes back to the start, so that the next [`FrameSource::next_frames`] returns the first run again.
     /// A looping stream repeats in this way.
     fn rewind(&mut self);
+    /// Goes to `frame`, counted from the start of the source, or to a place before it.
+    /// Returns the number of the frame that the next [`FrameSource::next_frames`] starts with.
+    /// The engine decodes the frames between the two and throws them away.
+    /// If `frame` is past the end of the source, the source goes to its end and returns its length.
+    ///
+    /// A source that does not have this function goes back to its start each time, which is slow for a place that is far into a long sound.
+    fn seek(&mut self, frame: u64) -> u64 {
+        let _ = frame;
+        self.rewind();
+        0
+    }
     /// The length of the whole source in frames, if the source knows it before it is decoded.
     /// The engine only uses it to say how long the sound is (see [`VoiceProgress`](crate::VoiceProgress)).
     /// If the source does not know it, the engine learns the length when it has decoded the source to its end.
@@ -85,6 +98,10 @@ impl FrameSource for Box<dyn FrameSource> {
         (**self).rewind()
     }
 
+    fn seek(&mut self, frame: u64) -> u64 {
+        (**self).seek(frame)
+    }
+
     fn frame_count(&self) -> Option<u64> {
         (**self).frame_count()
     }
@@ -105,6 +122,10 @@ impl FrameSource for crate::vorbis::Decoder {
 
     fn rewind(&mut self) {
         crate::vorbis::Decoder::rewind(self)
+    }
+
+    fn seek(&mut self, frame: u64) -> u64 {
+        crate::vorbis::Decoder::seek(self, frame)
     }
 
     fn frame_count(&self) -> Option<u64> {
@@ -130,8 +151,19 @@ struct Shared {
     /// The length of the source in seconds, as the bits of an `f64`: what the source says of itself, and then what the feeder counted.
     /// 0 means that the length is not known.
     length: AtomicU64,
-    /// The same for one lap of a stream that loops, from the moment when the feeder has counted a whole lap.
-    lap: AtomicU64,
+    /// The start and the end of the part that repeats, in the same form, for a stream that loops.
+    /// The end is 0 until the feeder has come to it one time.
+    lap_start: AtomicU64,
+    lap_end: AtomicU64,
+    /// The place in the source that the reader last asked for, in seconds, as the bits of an `f64`.
+    asked_place: AtomicU64,
+    /// The number of times that the reader asked for a place.
+    asked: AtomicU64,
+    /// The number of the last request that the writer has answered.
+    answered: AtomicU64,
+    /// The number of the first sample of that answer.
+    /// The samples before it belong to the place that the reader has left.
+    answer_starts: AtomicU64,
 }
 
 impl Shared {
@@ -147,6 +179,19 @@ pub struct StreamWriter {
     /// The number of samples that can wait to be read at the same time.
     /// Beyond that number, the writer waits for the reader.
     capacity: usize,
+    channels: u64,
+    /// The number of the last request of the reader that the feeder has seen.
+    seen: Cell<u64>,
+}
+
+/// What became of a run of frames that was given to [`StreamWriter::write_run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wrote {
+    All,
+    /// The reader asked for another place, so the rest of the run is not needed.
+    AskedElsewhere,
+    /// The reader is done with the stream.
+    Closed,
 }
 
 /// The consuming end of a stream, owned by a voice of the mixer.
@@ -164,6 +209,8 @@ pub struct StreamReader {
     /// The writer has finished, and everything that the writer wrote is in the window.
     /// So the frame after the last frame of the window is the end of the stream.
     complete: bool,
+    /// The number of the request that the reader waits for, if it has asked for another place and the writer has not answered yet.
+    waiting: Option<u64>,
 }
 
 /// A connected pair of a writer and a reader, for a stream of the given format.
@@ -181,11 +228,18 @@ pub fn channel(sample_rate: u32, channels: u16) -> (StreamWriter, StreamReader) 
         ended: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         length: AtomicU64::new(0),
-        lap: AtomicU64::new(0),
+        lap_start: AtomicU64::new(0),
+        lap_end: AtomicU64::new(0),
+        asked_place: AtomicU64::new(0),
+        asked: AtomicU64::new(0),
+        answered: AtomicU64::new(0),
+        answer_starts: AtomicU64::new(0),
     });
     let writer = StreamWriter {
         shared: shared.clone(),
         capacity,
+        channels: u64::from(channels),
+        seen: Cell::new(0),
     };
     let reader = StreamReader {
         shared,
@@ -195,6 +249,7 @@ pub fn channel(sample_rate: u32, channels: u16) -> (StreamWriter, StreamReader) 
         window_start: 0,
         window_end: 0,
         complete: false,
+        waiting: None,
     };
     (writer, reader)
 }
@@ -203,12 +258,22 @@ impl StreamWriter {
     /// Appends a run of interleaved frames, one piece at a time, as the reader makes room for it.
     /// Returns `false` if the reader is done with the stream.
     /// In that case there is no reason to produce more.
+    #[cfg(test)]
     pub fn write(&self, frames: &[f32]) -> bool {
+        self.write_run(frames) == Wrote::All
+    }
+
+    /// Appends a run of interleaved frames, one piece at a time, as the reader makes room for it.
+    /// Stops before the end of the run if the reader needs no more of it.
+    fn write_run(&self, frames: &[f32]) -> Wrote {
         let shared = &*self.shared;
         let mut rest = frames;
         while !rest.is_empty() {
             if shared.closed.load(Ordering::Acquire) {
-                return false;
+                return Wrote::Closed;
+            }
+            if self.is_asked_elsewhere() {
+                return Wrote::AskedElsewhere;
             }
             let written = shared.written.load(Ordering::Relaxed);
             let waiting = (written - shared.released.load(Ordering::Acquire)) as usize;
@@ -229,7 +294,50 @@ impl StreamWriter {
                 .store(written + piece.len() as u64, Ordering::Release);
             rest = later;
         }
-        !shared.closed.load(Ordering::Acquire)
+        if shared.closed.load(Ordering::Acquire) {
+            Wrote::Closed
+        } else {
+            Wrote::All
+        }
+    }
+
+    /// Whether the reader is done with the stream.
+    fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::Acquire)
+    }
+
+    /// Whether the reader has asked for a place since the last [`StreamWriter::take_request`].
+    fn is_asked_elsewhere(&self) -> bool {
+        self.shared.asked.load(Ordering::Acquire) != self.seen.get()
+    }
+
+    /// Returns the place that the reader asks for, in seconds, if it has asked since the last call.
+    fn take_request(&self) -> Option<f64> {
+        let asked = self.shared.asked.load(Ordering::Acquire);
+        if asked == self.seen.replace(asked) {
+            return None;
+        }
+        // If the reader asks again at this moment, this can be the place of the later request.
+        // The feeder then goes there two times, and the reader only waits for the second time.
+        Some(f64::from_bits(
+            self.shared.asked_place.load(Ordering::Relaxed),
+        ))
+    }
+
+    /// Tells the reader that what is written from now on starts at the place of the last request.
+    fn answer(&self) {
+        let shared = &*self.shared;
+        // A stream that had come to its end goes on.
+        shared.ended.store(false, Ordering::Relaxed);
+        // The last run may have been cut in the middle of a frame.
+        // The rest of this frame is never read, so whatever is there can stay.
+        let written = shared
+            .written
+            .load(Ordering::Relaxed)
+            .next_multiple_of(self.channels.max(1));
+        shared.written.store(written, Ordering::Release);
+        shared.answer_starts.store(written, Ordering::Relaxed);
+        shared.answered.store(self.seen.get(), Ordering::Release);
     }
 
     /// Says how long the source is, in seconds.
@@ -237,15 +345,16 @@ impl StreamWriter {
         store_seconds(&self.shared.length, seconds);
     }
 
-    /// Says how long each lap of the source is, in seconds.
+    /// Says where the part that repeats starts and ends, in seconds.
     /// The feeder says this before it writes the first frame of the second lap, so the reader is still in the first lap.
-    fn set_lap(&self, seconds: f64) {
-        store_seconds(&self.shared.lap, seconds);
+    fn set_lap(&self, start: f64, end: f64) {
+        store_seconds(&self.shared.lap_start, start);
+        store_seconds(&self.shared.lap_end, end);
     }
 
     /// Marks the stream as finished.
     /// When the reader has taken everything that was written, the voice of the reader ends.
-    pub fn end(self) {
+    pub fn end(&self) {
         self.shared.ended.store(true, Ordering::Release);
     }
 }
@@ -272,9 +381,11 @@ impl StreamTiming {
         Self::seconds(&self.shared.length)
     }
 
-    /// The length of one lap in seconds, if the stream loops and the feeder has decoded a whole lap.
-    pub fn lap(&self) -> Option<f64> {
-        Self::seconds(&self.shared.lap)
+    /// Where the part that repeats starts and ends, in seconds, if the stream loops and the feeder has come to the end of a lap.
+    pub fn lap(&self) -> Option<(f64, f64)> {
+        let end = Self::seconds(&self.shared.lap_end)?;
+        let start = f64::from_bits(self.shared.lap_start.load(Ordering::Relaxed));
+        (start < end).then_some((start, end))
     }
 }
 
@@ -297,7 +408,7 @@ impl StreamReader {
     /// This function is called once for each output buffer.
     /// The frames that are read after the call are the frames that were there at the time of the call.
     pub fn fetch(&mut self, until: u64) {
-        if self.complete || self.channels == 0 {
+        if self.complete || self.channels == 0 || self.waiting.is_some() {
             return;
         }
         // The two values are read in this order for a reason.
@@ -308,6 +419,54 @@ impl StreamReader {
         if ended && self.window_end == written {
             self.complete = true;
         }
+    }
+
+    /// Asks the writer to go on from the place `seconds` in the source.
+    /// Everything that was written before is dropped, and there is nothing to read until the writer answers (see [`StreamReader::arrived`]).
+    pub fn seek(&mut self, seconds: f64) {
+        let shared = &*self.shared;
+        shared
+            .asked_place
+            .store(seconds.to_bits(), Ordering::Relaxed);
+        self.waiting = Some(shared.asked.fetch_add(1, Ordering::Release) + 1);
+        self.complete = false;
+        self.drop_all_before(shared.written.load(Ordering::Acquire));
+    }
+
+    /// Returns the stream position of the first frame of the place that was asked for, one time, when the writer has answered.
+    pub fn arrived(&mut self) -> Option<u64> {
+        // Only this reader asks, so a later answer cannot replace the answer that it waits for.
+        let answered = self.shared.answered.load(Ordering::Acquire);
+        if self.waiting != Some(answered) {
+            return None;
+        }
+        self.waiting = None;
+        let first = self.shared.answer_starts.load(Ordering::Relaxed);
+        self.drop_all_before(first);
+        Some(self.window_start)
+    }
+
+    /// Whether the reader can start to read: the first frames are there, or the stream has ended.
+    /// These frames are longer than the time in which a voice comes up from silence, even when the voice plays four times faster.
+    /// If a voice came up from silence before it had these frames, it would already be at its full gain when they come, and the listener would hear a click.
+    pub fn is_ready(&self) -> bool {
+        if self.waiting.is_some() {
+            return false;
+        }
+        let shared = &*self.shared;
+        let channels = self.channels.max(1);
+        // The ring may be smaller than this time, and then a part of the ring is enough.
+        let enough = (self.sample_rate as usize / 50).min(shared.samples.len() / channels / 4);
+        let start = self.window_start * channels as u64;
+        let there = shared.written.load(Ordering::Acquire).saturating_sub(start);
+        there >= (enough.max(1) * channels) as u64 || shared.ended.load(Ordering::Acquire)
+    }
+
+    /// Releases every sample before `sample`, and continues the window from there.
+    fn drop_all_before(&mut self, sample: u64) {
+        self.window_start = sample.div_ceil(self.channels.max(1) as u64);
+        self.window_end = self.window_start;
+        self.shared.released.store(sample, Ordering::Release);
     }
 
     /// The stream position just after the last frame in the window.
@@ -366,99 +525,255 @@ impl Drop for StreamReader {
     }
 }
 
-/// Sends `source` into `writer` until the source ends, or the source fails, or the reader goes away.
-/// A looping source never ends: it is rewound and it plays again.
-/// The audio goes through `resampler` on the way, if the source is not at the rate that the stream of the writer was declared at.
-///
-/// The resampler is placed after the looping, not before the looping.
-/// So the resampler sees one lap follow the other lap as one single signal, which is how the laps are played.
-/// The resampler interpolates the seam of a loop like any other point.
-/// Otherwise the seam would be two ends that each fade into silence.
-fn feed(
-    mut source: impl FrameSource,
-    writer: StreamWriter,
-    looping: bool,
-    mut resampler: Option<StreamResampler>,
-) {
-    // A run that does not yet complete an output frame has nothing to write.
-    // Such a run must not wait for room in the ring to write nothing.
-    let write = |frames: &[f32]| frames.is_empty() || writer.write(frames);
+/// What a stream plays of its source.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Route {
+    /// The place that the stream starts from, in seconds.
+    pub start: f64,
+    /// Whether the stream loops, and then which part of the source repeats.
+    /// `Some(None)` is a loop of the whole source.
+    pub looping: Option<Option<LoopRegion>>,
+}
 
-    // The number of samples since the start of the source, which gives the length of the source at its end.
-    // This also protects against a loop that never ends, on a source that rewinds to nothing.
-    let mut since_rewind = 0;
-    let per_second = f64::from(source.sample_rate()) * f64::from(source.channels());
-    loop {
-        match source.next_frames() {
-            Ok(Some(frames)) => {
-                since_rewind += frames.len() as u64;
-                let frames = match &mut resampler {
-                    Some(resampler) => resampler.push(&frames),
-                    None => frames,
-                };
-                if !write(&frames) {
-                    return;
+/// Sends a source into the writer of a stream.
+struct Feeder<S> {
+    source: S,
+    writer: StreamWriter,
+    /// The part that repeats, in frames of the source, if the stream loops.
+    /// The end is `None` for the end of the source.
+    region: Option<(u64, Option<u64>)>,
+    /// Converts the audio on the way, if the source is not at the rate that the stream was declared at.
+    ///
+    /// The resampler is placed after the looping, not before the looping.
+    /// So the resampler sees one lap follow the other lap as one single signal, which is how the laps are played.
+    /// The resampler interpolates the seam of a loop like any other point.
+    /// Otherwise the seam would be two ends that each fade into silence.
+    resampler: Option<StreamResampler>,
+    /// The rate that the resampler converts to.
+    output_rate: u32,
+    /// The number of the frame that comes next out of the source.
+    at: u64,
+    /// The place that the feeder goes to: the frames before it are thrown away.
+    from: u64,
+    /// The feeder has just started a new lap, and the source gave no frame since then.
+    /// This protects against a loop that never ends, on a source that gives nothing any more.
+    empty_lap: bool,
+}
+
+/// What the feeder does next.
+enum Next {
+    Continue,
+    /// The source has nothing more to give, and the stream does not loop.
+    End,
+    /// The reader is done with the stream.
+    Stop,
+}
+
+impl<S: FrameSource> Feeder<S> {
+    fn seconds(&self, frame: u64) -> f64 {
+        frame as f64 / f64::from(self.source.sample_rate())
+    }
+
+    fn go_to(&mut self, frame: u64) {
+        self.at = self.source.seek(frame).min(frame);
+        self.from = frame;
+        self.empty_lap = false;
+    }
+
+    /// Runs until the reader is done with the stream.
+    fn run(&mut self) {
+        if self.from > 0 {
+            self.go_to(self.from);
+        }
+        // The feeder can go through the source for a long time without writing anything, on its way to a place.
+        // So it looks here whether the reader is still there, and not only when it writes.
+        while !self.writer.is_closed() {
+            if let Some(seconds) = self.writer.take_request() {
+                self.go_to(frame_at(seconds, self.source.sample_rate()));
+                // The two places have nothing to do with each other, so nothing is interpolated between them.
+                self.resampler = self.new_resampler();
+                self.writer.answer();
+            }
+            let next = match self.source.next_frames() {
+                Ok(Some(frames)) => self.take(&frames),
+                Ok(None) => {
+                    let length = self.seconds(self.at);
+                    if self.region.is_none() {
+                        self.writer.set_length(length);
+                    }
+                    self.end_of_lap(self.at)
                 }
-            }
-            Ok(None) if looping && since_rewind > 0 => {
-                writer.set_lap(since_rewind as f64 / per_second);
-                source.rewind();
-                since_rewind = 0;
-            }
-            Ok(None) => {
-                writer.set_length(since_rewind as f64 / per_second);
-                break;
-            }
-            Err(err) => {
-                crate::warning::warn(format_args!("audio stream stopped: {err}"));
-                break;
+                Err(err) => {
+                    crate::warning::warn(format_args!("audio stream stopped: {err}"));
+                    Next::End
+                }
+            };
+            match next {
+                Next::Continue => {}
+                Next::Stop => return,
+                Next::End => {
+                    if !self.wait_at_the_end() {
+                        return;
+                    }
+                }
             }
         }
     }
-    // The last output frames were waiting for source frames that will not come.
-    let tail = resampler
-        .map(|mut resampler| resampler.finish())
-        .unwrap_or_default();
-    if !write(&tail) {
-        return;
+
+    fn new_resampler(&self) -> Option<StreamResampler> {
+        StreamResampler::between(
+            self.source.sample_rate(),
+            self.output_rate,
+            self.source.channels() as usize,
+        )
     }
-    writer.end();
+
+    /// Sends a run of frames of the source, without what is before the place that the feeder goes to, and without what is after the end of the lap.
+    fn take(&mut self, frames: &[f32]) -> Next {
+        let channels = usize::from(self.source.channels()).max(1);
+        let count = (frames.len() / channels) as u64;
+        self.empty_lap &= count == 0;
+        let start = self.at;
+        self.at += count;
+        let lap_end = match self.region {
+            Some((_, Some(end))) if end <= self.at => Some(end),
+            _ => None,
+        };
+        let first = (self.from.max(start) - start).min(count) as usize;
+        let last = (lap_end.unwrap_or(self.at).max(start) - start) as usize;
+        if first < last {
+            let run = &frames[first * channels..last * channels];
+            let wrote = match &mut self.resampler {
+                Some(resampler) => self.writer.write_run(&resampler.push(run)),
+                None => self.writer.write_run(run),
+            };
+            match wrote {
+                Wrote::All => {}
+                // The loop of `run` sees the request.
+                Wrote::AskedElsewhere => return Next::Continue,
+                Wrote::Closed => return Next::Stop,
+            }
+        }
+        match lap_end {
+            Some(end) => self.end_of_lap(end),
+            None => Next::Continue,
+        }
+    }
+
+    /// Goes back to the start of the part that repeats, if the stream loops.
+    /// The source has come to frame `end`, which is the end of this part.
+    fn end_of_lap(&mut self, end: u64) -> Next {
+        let Some((start, _)) = self.region else {
+            return Next::End;
+        };
+        if self.empty_lap || end == 0 {
+            return Next::End;
+        }
+        // A part that starts after the end of the source is not there, so the whole source repeats.
+        let start = if start < end { start } else { 0 };
+        self.writer.set_lap(self.seconds(start), self.seconds(end));
+        // The place that the feeder goes to can be past the end: it is then a place in a later lap.
+        let past = self.from.saturating_sub(end);
+        self.go_to(start + past % (end - start));
+        self.empty_lap = true;
+        Next::Continue
+    }
+
+    /// Ends the stream, and waits until the reader has read it to its end or asks for another place.
+    /// Returns `false` when the reader is done with the stream.
+    fn wait_at_the_end(&mut self) -> bool {
+        // The last output frames were waiting for source frames that will not come.
+        if let Some(tail) = self.resampler.as_mut().map(StreamResampler::finish) {
+            match self.writer.write_run(&tail) {
+                Wrote::All => {}
+                Wrote::AskedElsewhere => return true,
+                Wrote::Closed => return false,
+            }
+        }
+        self.writer.end();
+        while !self.writer.is_asked_elsewhere() {
+            if self.writer.is_closed() {
+                return false;
+            }
+            thread::sleep(FEEDER_POLL);
+        }
+        true
+    }
 }
 
 /// Starts the thread that decodes `source` ahead of playback, and returns the reader to give to the mixer.
-/// The thread ends by itself when the stream ends or when the reader is dropped.
+/// The thread ends by itself when the reader has read the stream to its end, or when the reader is dropped.
 ///
 /// The stream of the reader is at `output_rate`, which is the rate of the device.
 /// A source at another rate is converted on that same thread (see [`crate::resample`]), so that the mixer only has to copy the audio out.
 pub fn spawn_feeder(
     source: impl FrameSource,
-    looping: bool,
+    route: Route,
     output_rate: u32,
 ) -> io::Result<StreamReader> {
-    let resampler = StreamResampler::between(
-        source.sample_rate(),
-        output_rate,
-        source.channels() as usize,
-    );
+    let rate = source.sample_rate();
+    let resampler = StreamResampler::between(rate, output_rate, source.channels() as usize);
     // No resampler means that there is nothing to convert, or that nothing can be converted (a rate of zero).
     // In both cases the stream stays at the rate that its source declares.
     let stream_rate = match resampler {
         Some(_) => output_rate,
-        None => source.sample_rate(),
+        None => rate,
     };
     let (writer, reader) = channel(stream_rate, source.channels());
-    if let Some(frames) = source.frame_count() {
-        writer.set_length(frames as f64 / f64::from(source.sample_rate()));
+    let region = route.looping.map(|region| {
+        let region = region.unwrap_or_default();
+        let start = frame_at(region.start, rate);
+        // A region that holds nothing is no region.
+        let end = region.end.map(|end| frame_at(end, rate));
+        match end {
+            Some(end) if end <= start => (0, None),
+            end => (start, end),
+        }
+    });
+    let lap_end = region.and_then(|(_, end)| end);
+    let frames = source.frame_count().map(|frames| match lap_end {
+        Some(end) => frames.min(end),
+        None => frames,
+    });
+    if let Some(frames) = frames {
+        writer.set_length(frames as f64 / f64::from(rate));
     }
+    // The ends of a lap are known now if something says where the lap ends.
+    // The feeder says it again when it comes to this end, in case the source is shorter than it says.
+    if let (Some((start, _)), Some(end)) = (region, frames.or(lap_end)) {
+        let start = if start < end { start } else { 0 };
+        writer.set_lap(start as f64 / f64::from(rate), end as f64 / f64::from(rate));
+    }
+    let mut feeder = Feeder {
+        source,
+        writer,
+        region,
+        resampler,
+        output_rate,
+        at: 0,
+        from: frame_at(route.start, rate),
+        empty_lap: false,
+    };
     thread::Builder::new()
         .name("audio-stream".into())
-        .spawn(move || feed(source, writer, looping, resampler))?;
+        .spawn(move || feeder.run())?;
     Ok(reader)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From the start to the end, one time.
+    const ONCE: Route = Route {
+        start: 0.0,
+        looping: None,
+    };
+    /// From the start to the end, again and again.
+    const ROUND: Route = Route {
+        start: 0.0,
+        looping: Some(None),
+    };
     use std::time::Instant;
 
     /// A mono source that counts up from 0 in runs of `run` frames, for `total` frames.
@@ -560,7 +875,7 @@ mod tests {
         };
         // This is ten times what the stream holds at one time.
         // So the reader must release what it has read, or the feeder cannot continue.
-        let mut reader = spawn_feeder(source, false, 100).unwrap();
+        let mut reader = spawn_feeder(source, ONCE, 100).unwrap();
         for n in 0..1000u64 {
             fetch_blocking(&mut reader, n + 1);
             assert_eq!(reader.frame(n as i64).0, n as f32);
@@ -649,7 +964,7 @@ mod tests {
             total: 250,
             run: 64,
         };
-        let mut reader = spawn_feeder(source, true, 100).unwrap();
+        let mut reader = spawn_feeder(source, ROUND, 100).unwrap();
         for n in 0..600u64 {
             fetch_blocking(&mut reader, n + 1);
             assert_eq!(reader.frame(n as i64).0, (n % 250) as f32, "frame {n}");
@@ -669,7 +984,7 @@ mod tests {
         assert!(lap > 1000, "fixture is only {lap} frames");
 
         let decoder = crate::open_ogg_vorbis(ogg).unwrap();
-        let mut reader = spawn_feeder(decoder, true, whole.sample_rate).unwrap();
+        let mut reader = spawn_feeder(decoder, ROUND, whole.sample_rate).unwrap();
         let mut position = 0u64;
         while position < lap * 5 / 2 {
             let until = position + 512;
@@ -736,7 +1051,7 @@ mod tests {
             next: 0,
             total: 4410,
         };
-        let mut reader = spawn_feeder(source, false, 48_000).unwrap();
+        let mut reader = spawn_feeder(source, ONCE, 48_000).unwrap();
         assert_eq!(reader.sample_rate(), 48_000, "the mixer has only to copy");
         fetch_blocking(&mut reader, u64::MAX);
         // A tenth of a second went in, and a tenth of a second comes out.
@@ -754,7 +1069,7 @@ mod tests {
             next: 0,
             total: 441,
         };
-        let mut reader = spawn_feeder(source, true, 48_000).unwrap();
+        let mut reader = spawn_feeder(source, ROUND, 48_000).unwrap();
         fetch_blocking(&mut reader, 2000);
         assert_on_the_tone(&reader, 100..2000);
         assert_eq!(reader.end(), None, "a loop has no end");
@@ -769,7 +1084,7 @@ mod tests {
             total: 10,
             run: 64,
         };
-        let mut reader = spawn_feeder(source, false, 0).unwrap();
+        let mut reader = spawn_feeder(source, ONCE, 0).unwrap();
         assert_eq!(reader.sample_rate(), 100);
         fetch_blocking(&mut reader, u64::MAX);
         assert_eq!(reader.end(), Some(10));
@@ -783,7 +1098,116 @@ mod tests {
             total: usize::MAX,
             run: 64,
         };
-        let feeder = thread::spawn(move || feed(source, writer, true, None));
+        let mut feeder = Feeder {
+            source,
+            writer,
+            region: Some((0, None)),
+            resampler: None,
+            output_rate: 100,
+            at: 0,
+            from: 0,
+            empty_lap: false,
+        };
+        let feeder = thread::spawn(move || feeder.run());
+        drop(reader);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !feeder.is_finished() {
+            assert!(Instant::now() < deadline, "feeder still running after 5 s");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_reader_that_goes_elsewhere_reads_nothing_of_the_old_place() {
+        let (writer, mut reader) = channel(100, 2);
+        // The stream has come to its end, and it was written up to the middle of a frame.
+        writer.write(&[1.0, 1.0, 2.0, 2.0, 3.0]);
+        writer.end();
+        reader.fetch(10);
+        assert_eq!(reader.end(), Some(2));
+        reader.seek(1.5);
+        assert_eq!(reader.end(), None);
+        assert_eq!(reader.frame(0), (0.0, 0.0));
+        // Until the writer answers, there is nothing to read, whatever is still written.
+        assert_eq!(reader.arrived(), None);
+        reader.fetch(10);
+        assert_eq!(reader.window_end(), 2 + 1);
+        assert!(!writer.write(&[9.0, 9.0]), "the writer must first go there");
+        assert_eq!(writer.take_request(), Some(1.5));
+        assert_eq!(writer.take_request(), None);
+        writer.answer();
+        let first = reader.arrived().expect("the writer has answered");
+        assert_eq!((first, reader.arrived()), (3, None));
+        // The new frames are whole frames, and the stream has not ended.
+        writer.write(&[4.0, 5.0]);
+        reader.fetch(10);
+        assert_eq!(reader.end(), None);
+        assert_eq!(reader.frame(3), (4.0, 5.0));
+        assert_eq!(reader.frame(2), (0.0, 0.0));
+        // Of two requests, only the last one counts.
+        reader.seek(2.5);
+        assert_eq!(writer.take_request(), Some(2.5));
+        reader.seek(3.5);
+        writer.answer();
+        assert_eq!(reader.arrived(), None);
+        assert_eq!(writer.take_request(), Some(3.5));
+        writer.answer();
+        assert_eq!(reader.arrived(), Some(4));
+    }
+
+    /// Reads `count` frames from the stream position `first`.
+    fn read_from(reader: &mut StreamReader, first: u64, count: u64) -> Vec<f32> {
+        fetch_blocking(reader, first + count);
+        (first..first + count)
+            .map(|n| reader.frame(n as i64).0)
+            .collect()
+    }
+
+    #[test]
+    fn a_place_sounds_the_same_whether_the_stream_starts_there_or_goes_there() {
+        // At another rate, so that every frame is made from the frames around it.
+        let source = || Tone {
+            next: 0,
+            total: 44_100,
+        };
+        let start = 0.3;
+        let there = Route { start, ..ONCE };
+        let mut started = spawn_feeder(source(), there, 48_000).unwrap();
+        let mut went = spawn_feeder(source(), ONCE, 48_000).unwrap();
+        fetch_blocking(&mut went, 1000);
+        went.seek(start);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let first = loop {
+            if let Some(first) = went.arrived() {
+                break first;
+            }
+            assert!(Instant::now() < deadline, "the feeder never came there");
+            thread::yield_now();
+        };
+        let expected = read_from(&mut started, 0, 2000);
+        assert!(read_from(&mut went, first, 2000) == expected);
+    }
+
+    #[test]
+    fn a_feeder_on_its_way_to_a_place_stops_when_its_reader_is_dropped() {
+        // The place is never reached, because the source never ends.
+        let (writer, reader) = channel(100, 1);
+        let mut feeder = Feeder {
+            source: Counter {
+                next: 0,
+                total: usize::MAX,
+                run: 64,
+            },
+            writer,
+            region: None,
+            resampler: None,
+            output_rate: 100,
+            at: 0,
+            from: u64::MAX,
+            empty_lap: false,
+        };
+        let feeder = thread::spawn(move || feeder.run());
+        thread::sleep(Duration::from_millis(5));
         drop(reader);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !feeder.is_finished() {

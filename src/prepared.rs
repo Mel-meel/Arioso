@@ -18,7 +18,7 @@
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::clip::Clip;
-use crate::resample::resample_clip;
+use crate::resample::{resample_clip, resample_region};
 
 struct Entry {
     /// The clip as the caller holds it.
@@ -28,9 +28,12 @@ struct Entry {
     source: Weak<Clip>,
     /// A loop and a one-shot are not converted in the same way (see [`resample_clip`]).
     /// So a clip that is played in both ways has two copies.
-    looping: bool,
+    /// For a loop, this is the first frame of the part that repeats, and the frame after its last frame.
+    region: Option<(usize, usize)>,
     sample_rate: u32,
     prepared: Arc<Clip>,
+    /// The same region in the copy.
+    prepared_region: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -43,13 +46,21 @@ impl PreparedClips {
     /// Returns `clip` itself when `clip` is already at that rate, or when `clip` has no rate to convert from.
     /// In the other cases, returns a converted copy.
     /// If this is the first time, the copy is made now, and this takes a time that is proportional to the length of the clip.
-    pub fn get(&self, clip: &Arc<Clip>, looping: bool, sample_rate: u32) -> Arc<Clip> {
+    /// `region` is the part that repeats, if the clip is played as a loop: its first frame, and the frame after its last frame.
+    /// It holds at least one frame of `clip`, and nothing past the end of `clip`.
+    /// Returns the place of this part in the returned clip too.
+    pub fn get(
+        &self,
+        clip: &Arc<Clip>,
+        region: Option<(usize, usize)>,
+        sample_rate: u32,
+    ) -> (Arc<Clip>, Option<(usize, usize)>) {
         if clip.sample_rate == sample_rate
             || clip.sample_rate == 0
             || sample_rate == 0
             || clip.frame_count() == 0
         {
-            return clip.clone();
+            return (clip.clone(), region);
         }
 
         if let Ok(mut entries) = self.entries.lock() {
@@ -57,11 +68,11 @@ impl PreparedClips {
             entries.retain(|entry| entry.source.strong_count() > 0);
             let found = entries.iter().find(|entry| {
                 std::ptr::eq(entry.source.as_ptr(), Arc::as_ptr(clip))
-                    && entry.looping == looping
+                    && entry.region == region
                     && entry.sample_rate == sample_rate
             });
             if let Some(entry) = found {
-                return entry.prepared.clone();
+                return (entry.prepared.clone(), entry.prepared_region);
             }
         }
 
@@ -69,16 +80,28 @@ impl PreparedClips {
         // The conversion can take some time, and the lookups of another thread have no reason to wait for it.
         // Two threads that play the same clip for the first time at the same moment can both convert the clip.
         // In that case the second copy is only an extra copy that is not needed.
-        let prepared = Arc::new(resample_clip(clip, sample_rate, looping));
+        let (prepared, prepared_region) = match region {
+            Some((start, end)) if (start, end) != (0, clip.frame_count()) => {
+                let (prepared, region) = resample_region(clip, sample_rate, start, end);
+                (prepared, Some(region))
+            }
+            _ => {
+                let prepared = resample_clip(clip, sample_rate, region.is_some());
+                let whole = region.map(|_| (0, prepared.frame_count()));
+                (prepared, whole)
+            }
+        };
+        let prepared = Arc::new(prepared);
         if let Ok(mut entries) = self.entries.lock() {
             entries.push(Entry {
                 source: Arc::downgrade(clip),
-                looping,
+                region,
                 sample_rate,
                 prepared: prepared.clone(),
+                prepared_region,
             });
         }
-        prepared
+        (prepared, prepared_region)
     }
 
     #[cfg(test)]
@@ -90,6 +113,17 @@ impl PreparedClips {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Returns the copy of a clip that is played one time, or as a loop of the whole clip.
+    fn get(
+        prepared: &PreparedClips,
+        clip: &Arc<Clip>,
+        looping: bool,
+        sample_rate: u32,
+    ) -> Arc<Clip> {
+        let region = looping.then(|| (0, clip.frame_count()));
+        prepared.get(clip, region, sample_rate).0
+    }
     use crate::bus::BusId;
     use crate::mixer::{AudioCommand, TestMixer, VoiceId, VoicePosition};
 
@@ -109,7 +143,7 @@ mod tests {
     fn a_clip_already_at_the_rate_is_handed_back_itself() {
         let prepared = PreparedClips::default();
         let clip = tone();
-        assert!(Arc::ptr_eq(&prepared.get(&clip, false, 44_100), &clip));
+        assert!(Arc::ptr_eq(&get(&prepared, &clip, false, 44_100), &clip));
         assert_eq!(prepared.len(), 0);
     }
 
@@ -127,12 +161,12 @@ mod tests {
             channels: 1,
         });
         assert!(Arc::ptr_eq(
-            &prepared.get(&no_rate, false, 48_000),
+            &get(&prepared, &no_rate, false, 48_000),
             &no_rate
         ));
-        assert!(Arc::ptr_eq(&prepared.get(&empty, false, 48_000), &empty));
+        assert!(Arc::ptr_eq(&get(&prepared, &empty, false, 48_000), &empty));
         let clip = tone();
-        assert!(Arc::ptr_eq(&prepared.get(&clip, false, 0), &clip));
+        assert!(Arc::ptr_eq(&get(&prepared, &clip, false, 0), &clip));
         assert_eq!(prepared.len(), 0);
     }
 
@@ -140,11 +174,11 @@ mod tests {
     fn a_clip_is_converted_once_and_found_again() {
         let prepared = PreparedClips::default();
         let clip = tone();
-        let first = prepared.get(&clip, false, 48_000);
+        let first = get(&prepared, &clip, false, 48_000);
         assert_eq!(first.sample_rate, 48_000);
         assert_eq!(first.frame_count(), 4800);
         // The second call uses another handle on the same clip, as a caller does when it clones its `Arc` to play the clip.
-        let second = prepared.get(&clip.clone(), false, 48_000);
+        let second = get(&prepared, &clip.clone(), false, 48_000);
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(prepared.len(), 1);
     }
@@ -154,8 +188,8 @@ mod tests {
         let prepared = PreparedClips::default();
         let (a, b) = (tone(), tone());
         assert!(!Arc::ptr_eq(
-            &prepared.get(&a, false, 48_000),
-            &prepared.get(&b, false, 48_000)
+            &get(&prepared, &a, false, 48_000),
+            &get(&prepared, &b, false, 48_000)
         ));
         assert_eq!(prepared.len(), 2);
     }
@@ -164,8 +198,8 @@ mod tests {
     fn a_loop_and_a_one_shot_of_the_same_clip_are_converted_apart() {
         let prepared = PreparedClips::default();
         let clip = tone();
-        let one_shot = prepared.get(&clip, false, 48_000);
-        let looped = prepared.get(&clip, true, 48_000);
+        let one_shot = get(&prepared, &clip, false, 48_000);
+        let looped = get(&prepared, &clip, true, 48_000);
         assert!(!Arc::ptr_eq(&one_shot, &looped));
         assert_eq!(prepared.len(), 2);
     }
@@ -174,13 +208,13 @@ mod tests {
     fn a_copy_goes_when_the_clip_it_was_made_from_does() {
         let prepared = PreparedClips::default();
         let (kept, dropped) = (tone(), tone());
-        prepared.get(&kept, false, 48_000);
-        let copy = Arc::downgrade(&prepared.get(&dropped, false, 48_000));
+        get(&prepared, &kept, false, 48_000);
+        let copy = Arc::downgrade(&get(&prepared, &dropped, false, 48_000));
         assert_eq!(prepared.len(), 2);
 
         drop(dropped);
         // The next lookup notices that the clip is gone, whatever clip the lookup is for.
-        prepared.get(&kept, false, 48_000);
+        get(&prepared, &kept, false, 48_000);
         assert_eq!(prepared.len(), 1);
         assert!(copy.upgrade().is_none(), "the copy's samples are freed");
     }
@@ -217,7 +251,7 @@ mod tests {
         // In the second way, the mixer converts the clip while it plays.
         // Both ways must give the same samples, except for rounding, and the same silence after the end.
         let clip = tone();
-        let prepared = PreparedClips::default().get(&clip, false, 48_000);
+        let prepared = get(&PreparedClips::default(), &clip, false, 48_000);
         let live = played_at_48k(clip, false, 5000);
         let ahead = played_at_48k(prepared, false, 5000);
         for (n, (a, b)) in ahead.iter().zip(&live).enumerate() {
@@ -232,7 +266,7 @@ mod tests {
         // 4410 frames at 44.1 kHz are exactly 4800 frames at 48 kHz.
         // So the loop is not stretched, and the two ways must agree on every lap of the loop.
         let clip = tone();
-        let prepared = PreparedClips::default().get(&clip, true, 48_000);
+        let prepared = get(&PreparedClips::default(), &clip, true, 48_000);
         let live = played_at_48k(clip, true, 12_000);
         let ahead = played_at_48k(prepared, true, 12_000);
         for (n, (a, b)) in ahead.iter().zip(&live).enumerate() {

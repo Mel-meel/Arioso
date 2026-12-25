@@ -99,6 +99,7 @@ mod alloc_count;
 mod bank;
 mod bus;
 mod clip;
+mod cue;
 mod description;
 mod downmix;
 mod edit;
@@ -140,6 +141,7 @@ pub use bank::{
 };
 pub use bus::{BusError, BusId, MAX_BUS_SENDS, MAX_BUSES};
 pub use clip::Clip;
+pub use cue::LoopRegion;
 pub use description::DescriptionError;
 pub use edit::{Description, Step};
 pub use effect::{
@@ -154,7 +156,7 @@ pub use history::{
     BusSummary, EffectSummary, EventSummary, ParameterSummary, ProfileHistory, ProfileRecorder,
     ProfileSummary, Spread,
 };
-use mixer::{AudioCommand, Mixer, MixerControl, Playing};
+use mixer::{AudioCommand, Cue, Mixer, MixerControl, Playing};
 pub use mixer::{MAX_PITCH, MAX_VOICES, MIN_PITCH, Playback, VoiceId, VoicePosition, VoiceSend};
 pub use ogg::packets as parse_ogg_packets;
 pub use parameter::{BindingId, Curve, ParameterError, ParameterId, Setting, Target};
@@ -168,6 +170,7 @@ pub use spatial::{
     Rolloff, doppler,
 };
 pub use stream::FrameSource;
+use stream::Route;
 pub use voices::{DEFAULT_VOICE_LIMIT, Priority};
 pub use vorbis::Decoder as VorbisDecoder;
 pub use vorbis::decode as decode_vorbis;
@@ -399,11 +402,13 @@ impl AudioEngine {
     /// The conversion takes some tens of milliseconds for each second of clip, and several times more in an unoptimized build.
     /// If the program calls this function while it loads, the conversion does not happen in the frame that first plays the sound.
     /// The engine does the conversion only one time for each clip.
+    /// A loop that repeats only a part of the clip (see [`LoopRegion`]) has a conversion of its own, and this function does not do it.
     /// The engine recognises the clip by its `Arc`, so keep that `Arc` and clone it to play the clip.
     /// This function does nothing for a clip that is already at that sample rate, or on an engine that mixes nothing.
     pub fn prepare_clip(&self, clip: &Arc<Clip>, looping: bool) {
         if let Some(sample_rate) = self.device_sample_rate {
-            self.prepared.get(clip, looping, sample_rate);
+            let region = looping.then(|| (0, clip.frame_count()));
+            self.prepared.get(clip, region, sample_rate);
         }
     }
 
@@ -777,12 +782,16 @@ impl AudioEngine {
             return id;
         };
         // The mixer gets a clip at the sample rate of the device, so that the audio thread only copies the clip (see `prepared.rs`).
-        let prepared = self.prepared.get(&clip, playback.looping, sample_rate);
+        let region = playback.looping.then(|| {
+            LoopRegion::within(playback.loop_region, clip.sample_rate, clip.frame_count())
+        });
+        let (prepared, region) = self.prepared.get(&clip, region, sample_rate);
+        let start = usable_start(playback.start);
         let mut control = self.control();
         // The clip that the caller holds is the clip that has a limit.
         // This is true whichever copy of the clip is played.
         let sound = control.sound_of(&clip);
-        control.queue(AudioCommand::Play {
+        let command = AudioCommand::Play {
             id,
             clip: prepared,
             position: playback.position,
@@ -797,7 +806,8 @@ impl AudioEngine {
             occlusion: playback.occlusion,
             obstruction: playback.obstruction,
             send: playback.send,
-        });
+        };
+        control.queue_cued(command, Cue { start, region });
         id
     }
 
@@ -923,28 +933,73 @@ impl AudioEngine {
             self.control().never_plays(id, None, None);
             return id;
         };
-        match stream::spawn_feeder(source, playback.looping, sample_rate) {
-            Ok(reader) => self.send(AudioCommand::PlayStream {
-                id,
-                reader,
-                position: playback.position,
-                gain: playback.gain,
-                bus: playback.bus,
-                priority: playback.priority,
-                pitch: playback.pitch,
-                sound: None,
-                fade_in: playback.fade_in,
-                attenuation: playback.attenuation,
-                occlusion: playback.occlusion,
-                obstruction: playback.obstruction,
-                send: playback.send,
-            }),
+        let start = usable_start(playback.start);
+        let route = Route {
+            start,
+            looping: playback.looping.then_some(playback.loop_region),
+        };
+        match stream::spawn_feeder(source, route, sample_rate) {
+            Ok(reader) => {
+                let command = AudioCommand::PlayStream {
+                    id,
+                    reader,
+                    position: playback.position,
+                    gain: playback.gain,
+                    bus: playback.bus,
+                    priority: playback.priority,
+                    pitch: playback.pitch,
+                    sound: None,
+                    fade_in: playback.fade_in,
+                    attenuation: playback.attenuation,
+                    occlusion: playback.occlusion,
+                    obstruction: playback.obstruction,
+                    send: playback.send,
+                };
+                self.control().queue_cued(
+                    command,
+                    Cue {
+                        start,
+                        region: None,
+                    },
+                );
+            }
             Err(err) => {
                 warning::warn(format_args!("cannot start an audio stream thread: {err}"));
                 self.control().never_plays(id, None, None);
             }
         }
         id
+    }
+
+    /// Makes the voice `id` go on from another place in its sound, `seconds` from the start of the recording.
+    ///
+    /// ```no_run
+    /// # use arioso::{AudioEngine, Event, VoicePosition};
+    /// # let engine = AudioEngine::new();
+    /// # let theme = engine.create_event(Event::default());
+    /// // The player leaves the village, and the music of the village stops.
+    /// let music = engine.post_event(theme, VoicePosition::Fixed);
+    /// let place = engine.voice_progress(music).map_or(0.0, |progress| progress.position);
+    /// engine.stop(music);
+    /// // The player comes back: the music goes on from the place where it was.
+    /// let music = engine.post_event(theme, VoicePosition::Fixed);
+    /// engine.seek(music, place);
+    /// ```
+    ///
+    /// The voice fades out where it is and fades in at the new place, each in a few milliseconds, so there is no click.
+    /// A voice that nobody has heard yet goes there directly, so the example above does not play the start of the music.
+    /// The place is exact to one frame of the recording.
+    ///
+    /// A sound that is decoded while it plays must first be decoded there, and the voice is silent until then.
+    /// This takes some tens of milliseconds for Ogg Vorbis, wherever the place is.
+    ///
+    /// In a loop, a place after the end of the part that repeats is a place in a later lap.
+    /// In another sound, a place after the end of the sound ends the voice.
+    /// A time that is not a finite number is ignored, and so is a voice that has ended.
+    pub fn seek(&self, id: VoiceId, seconds: f64) {
+        if seconds.is_finite() {
+            self.send(AudioCommand::Seek(id, seconds.max(0.0)));
+        }
     }
 
     pub fn stop(&self, id: VoiceId) {
@@ -1113,7 +1168,11 @@ impl AudioEngine {
         // A stream is opened, and the thread that decodes the stream is started.
         let playing = match &shot.plays {
             EventSound::Clip(clip) => {
-                Playing::Clip(self.prepared.get(clip, shot.looping, sample_rate))
+                let region = shot.looping.then(|| {
+                    LoopRegion::within(shot.loop_region, clip.sample_rate, clip.frame_count())
+                });
+                let (clip, region) = self.prepared.get(clip, region, sample_rate);
+                Playing::Clip(clip, region)
             }
             EventSound::Stream(stream) => {
                 let source = match stream.open() {
@@ -1123,7 +1182,11 @@ impl AudioEngine {
                         return never_plays();
                     }
                 };
-                match stream::spawn_feeder(source, shot.looping, sample_rate) {
+                let route = Route {
+                    start: 0.0,
+                    looping: shot.looping.then_some(shot.loop_region),
+                };
+                match stream::spawn_feeder(source, route, sample_rate) {
                     Ok(reader) => Playing::Stream(reader),
                     Err(error) => {
                         warning::warn(format_args!("cannot start an audio stream thread: {error}"));
@@ -1601,6 +1664,15 @@ impl Default for AudioEngine {
     }
 }
 
+/// The place that a sound starts from: a place that is not one, or that is before the start of the sound, is the start.
+fn usable_start(seconds: f64) -> f64 {
+    if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1853,7 +1925,11 @@ mod tests {
         };
         for _ in 0..3000 {
             let position = VoicePosition::Fixed;
-            match random(9) {
+            match random(10) {
+                9 if !playing.is_empty() => {
+                    let voice = playing[random(playing.len() as u64) as usize];
+                    engine.seek(voice, random(6000) as f64 / 48_000.0);
+                }
                 0 | 1 => {
                     let playback = Playback {
                         looping: random(4) == 0,
@@ -2172,7 +2248,7 @@ mod tests {
         let out = mix_left(&engine, 2390, 48_000);
         assert_eq!(engine.prepared.len(), 1);
         // The output is every second frame of the converted clip, exact to the bit.
-        let converted = engine.prepared.get(&clip, false, 48_000);
+        let converted = engine.prepared.get(&clip, None, 48_000).0;
         for (frame, &sample) in out.iter().enumerate() {
             assert_eq!(sample, converted.samples[2 * frame], "frame {frame}");
         }
@@ -2652,7 +2728,8 @@ mod tests {
         // The output is also equal to the converted clip, frame by frame.
         // This shows that the mixer copied the converted clip.
         // If the mixer had read the 44.1 kHz original between the frames of the original, some values would be rounded differently.
-        let converted = engine.prepared.get(&clip, true, 48_000);
+        let whole = Some((0, clip.frame_count()));
+        let converted = engine.prepared.get(&clip, whole, 48_000).0;
         assert_eq!(converted.sample_rate, 48_000);
         assert_eq!(converted.frame_count(), 4800);
         for (n, &value) in out.iter().enumerate() {
@@ -2884,6 +2961,434 @@ mod tests {
             assert!(laps == 0 || length == Some(f64::from(lap)), "{length:?}");
             laps == 5
         });
+    }
+
+    /// A clip whose sample number `n` is `(n + 1) / 262144`, so that a sample says which frame it is, and no sample is silence.
+    fn numbered(frames: u32) -> Arc<Clip> {
+        Arc::new(Clip {
+            samples: (1..=frames).map(|n| n as f32 / 262_144.0).collect(),
+            sample_rate: 48_000,
+            channels: 1,
+        })
+    }
+
+    /// The same sound as [`numbered`], decoded while it plays.
+    struct Numbered {
+        frames: u32,
+        next: u32,
+        /// The number of times that the source was sent to a place, if it knows how to go there.
+        seeks: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    }
+
+    impl FrameSource for Numbered {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+        fn channels(&self) -> u16 {
+            // Three channels, so that a run can be cut in the middle of a frame.
+            3
+        }
+        fn next_frames(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
+            let end = (self.next + 777).min(self.frames);
+            // The third channel of a Vorbis stream is the right side, and the second is the middle.
+            let run: Vec<f32> = (self.next + 1..=end)
+                .flat_map(|n| [n as f32 / 262_144.0, 0.0, 0.0])
+                .collect();
+            self.next = end;
+            Ok(Some(run).filter(|run| !run.is_empty()))
+        }
+        fn rewind(&mut self) {
+            self.next = 0;
+        }
+        fn seek(&mut self, frame: u64) -> u64 {
+            let Some(seeks) = &self.seeks else {
+                self.rewind();
+                return 0;
+            };
+            seeks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // To a place that is a little before.
+            self.next = frame.min(u64::from(self.frames)).saturating_sub(100) as u32;
+            u64::from(self.next)
+        }
+    }
+
+    fn numbered_stream(frames: u32) -> Numbered {
+        Numbered {
+            frames,
+            next: 0,
+            seeks: None,
+        }
+    }
+
+    /// Mixes until at least `count` frames were heard, and returns the number of each frame that was heard.
+    /// `scale` is what the engine makes of a sample of 1.
+    fn frames_heard(engine: &AudioEngine, count: usize, scale: f32) -> Vec<u32> {
+        let mut heard = Vec::new();
+        mix_until(engine, |out| {
+            let sounding = out.iter().filter(|&&sample| sample != 0.0);
+            heard.extend(sounding.map(|sample| (sample / scale * 262_144.0).round() as u32 - 1));
+            heard.len() >= count || engine.active_voice_count() == 0
+        });
+        heard
+    }
+
+    /// The number of each frame that a sound of `frames` frames plays from frame `start`.
+    /// `lap` is the part that repeats, if the sound loops.
+    fn path(start: u32, frames: u32, lap: Option<(u32, u32)>, count: usize) -> Vec<u32> {
+        let mut at = start;
+        let mut path = Vec::new();
+        while path.len() < count {
+            match lap {
+                Some((from, to)) if at >= to => at = from + (at - from) % (to - from),
+                None if at >= frames => break,
+                _ => {}
+            }
+            path.push(at);
+            at += 1;
+        }
+        path
+    }
+
+    #[test]
+    fn a_sound_starts_where_it_is_told_and_repeats_only_its_region() {
+        let time = |frame: u32| f64::from(frame) / 48_000.0;
+        let region = |start, end: Option<u32>| LoopRegion {
+            start: time(start),
+            end: end.map(time),
+        };
+        // How three channels are folded down to the left side, which has only the first of them here.
+        let scale = {
+            let engine = AudioEngine::offline(48_000);
+            engine.play_stream(numbered_stream(1), VoicePosition::Fixed, false, 1.0);
+            let mut scale = 0.0;
+            mix_until(&engine, |out| {
+                scale = out.iter().copied().fold(0.0, f32::max) * 262_144.0;
+                scale != 0.0
+            });
+            scale
+        };
+        // The start, the region if the sound loops, and the lap that is expected.
+        let cases = [
+            (0, None, None),
+            (4000, None, None),
+            (4999, None, None),
+            (0, Some(None), Some((0, 5000))),
+            (3000, Some(None), Some((0, 5000))),
+            (0, Some(Some(region(1234, None))), Some((1234, 5000))),
+            (0, Some(Some(region(1234, Some(2001)))), Some((1234, 2001))),
+            (
+                1500,
+                Some(Some(region(1234, Some(2001)))),
+                Some((1234, 2001)),
+            ),
+            // A start after the end of the region is a place in a later lap.
+            (
+                4000,
+                Some(Some(region(1234, Some(2001)))),
+                Some((1234, 2001)),
+            ),
+            // A lap that is shorter than a buffer, and a lap of one frame.
+            (0, Some(Some(region(700, Some(760)))), Some((700, 760))),
+            (0, Some(Some(region(700, Some(701)))), Some((700, 701))),
+            // An end after the end of the sound, and a region that holds nothing.
+            (0, Some(Some(region(1234, Some(9000)))), Some((1234, 5000))),
+            (0, Some(Some(region(2000, Some(1000)))), Some((0, 5000))),
+            (0, Some(Some(region(8000, None))), Some((0, 5000))),
+        ];
+        for (start, looping, lap) in cases {
+            let playback = Playback {
+                start: time(start),
+                looping: looping.is_some(),
+                loop_region: looping.flatten(),
+                ..Playback::default()
+            };
+            let expected = path(start, 5000, lap, 12_000);
+            let engine = AudioEngine::offline(48_000);
+            let voice = engine.play_clip_with(numbered(5000), playback);
+            let position = engine.voice_progress(voice).unwrap().position;
+            assert!((position - time(expected[0])).abs() < 1e-9, "{playback:?}");
+            let heard = frames_heard(&engine, 12_000, 1.0);
+            let both = heard.len().min(expected.len());
+            assert!(heard[..both] == expected[..both], "clip, {playback:?}");
+            assert!(both == expected.len() || heard.len() >= 12_000);
+
+            let engine = AudioEngine::offline(48_000);
+            let voice = engine.play_stream_with(numbered_stream(5000), playback);
+            let position = engine.voice_progress(voice).unwrap().position;
+            assert!((position - time(expected[0])).abs() < 1e-9, "{playback:?}");
+            let heard = frames_heard(&engine, 12_000, scale);
+            let both = heard.len().min(expected.len());
+            assert!(heard[..both] == expected[..both], "stream, {playback:?}");
+            assert_eq!(both, expected.len());
+        }
+        // A start that is not a time is the start of the sound.
+        for start in [f64::NAN, f64::INFINITY, -1.0] {
+            let engine = AudioEngine::offline(48_000);
+            let playback = Playback {
+                start,
+                ..Playback::default()
+            };
+            engine.play_clip_with(numbered(300), playback);
+            assert_eq!(frames_heard(&engine, 300, 1.0), path(0, 300, None, 300));
+        }
+    }
+
+    #[test]
+    fn a_place_that_is_out_of_all_reason_ends_the_sound_or_is_in_its_loop() {
+        for seconds in [11.0, 1e14, 1e300, f64::MAX] {
+            for (pitch, looping, sample_rate) in [
+                (1.0, false, 48_000),
+                (2.0, false, 48_000),
+                (0.3, false, 44_100),
+                (2.0, true, 48_000),
+                (1.0, true, 44_100),
+            ] {
+                let clip = Arc::new(Clip {
+                    samples: vec![0.5; 4800],
+                    sample_rate,
+                    channels: 1,
+                });
+                let playback = Playback {
+                    pitch,
+                    looping,
+                    ..Playback::default()
+                };
+                let engine = AudioEngine::offline(48_000);
+                let started = Playback {
+                    start: seconds,
+                    ..playback
+                };
+                let started = engine.play_clip_with(clip.clone(), started);
+                let sent = engine.play_clip_with(clip, playback);
+                for _ in 0..3 {
+                    engine.render(&mut [0.0; 1024]);
+                    engine.seek(sent, seconds);
+                }
+                engine.render(&mut [0.0; 1024]);
+                for voice in [started, sent] {
+                    let progress = engine.voice_progress(voice);
+                    assert_eq!(progress.is_some(), looping, "{seconds}, {playback:?}");
+                    assert!(progress.is_none_or(|p| p.position <= p.length.unwrap()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_event_repeats_the_region_that_it_says() {
+        let region = LoopRegion {
+            start: 1234.0 / 48_000.0,
+            end: Some(2001.0 / 48_000.0),
+        };
+        let stream = StreamSound::new(|| Ok(Box::new(Ramp::of(5000, 48_000))));
+        for (sound, first) in [
+            (EventSound::from(numbered(5000)), 0),
+            // (The first sample of this ramp is 0, so the first frame that is heard is the second one.)
+            (EventSound::from(stream), 1),
+        ] {
+            let engine = AudioEngine::offline(48_000);
+            let event = engine.create_event(Event {
+                looping: true,
+                loop_region: Some(region),
+                ..Event::new([sound])
+            });
+            engine.post_event(event, VoicePosition::Fixed);
+            let heard: Vec<u32> = frames_heard(&engine, 5000, 1.0)
+                .into_iter()
+                .map(|frame| frame + first)
+                .collect();
+            let expected = path(first, 5000, Some((1234, 2001)), heard.len());
+            assert!(heard == expected);
+        }
+    }
+
+    #[test]
+    fn a_voice_goes_to_another_place_in_its_sound() {
+        let time = |frame: u32| f64::from(frame) / 48_000.0;
+        let seeks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // A clip, a stream that goes back to its start each time, and a stream that knows how to go to a place.
+        for kind in 0..3 {
+            let engine = AudioEngine::offline(48_000);
+            let playback = Playback {
+                looping: true,
+                loop_region: Some(LoopRegion {
+                    start: time(20_000),
+                    end: Some(time(150_000)),
+                }),
+                ..Playback::default()
+            };
+            let voice = match kind {
+                0 => engine.play_clip_with(numbered(200_000), playback),
+                _ => engine.play_stream_with(
+                    Numbered {
+                        seeks: (kind == 2).then(|| seeks.clone()),
+                        ..numbered_stream(200_000)
+                    },
+                    playback,
+                ),
+            };
+            // Before the first buffer, the voice goes there without playing its start.
+            engine.seek(voice, time(5000));
+            let position = || engine.voice_progress(voice).unwrap().position * 48_000.0;
+            // The place that was asked for, and the place where it is in the loop.
+            for (asked, place) in [
+                (5000, 5000),
+                (100_000, 100_000),
+                (100, 100),
+                (149_990, 149_990),
+                (150_000, 20_000),
+                (180_000, 50_000),
+                (0, 0),
+            ] {
+                engine.seek(voice, time(asked));
+                // A second seek takes the place of the first.
+                if asked == 100 {
+                    engine.seek(voice, time(70_000));
+                    engine.seek(voice, time(asked));
+                }
+                // The old place fades out for one buffer.
+                // Then, in one buffer or later, the new place comes up from silence.
+                // (The first time, there is no old place, and this buffer already plays the new one.)
+                let out = mix_left(&engine, 256, 48_000);
+                let sounding = out.iter().filter(|&&sample| sample != 0.0).count();
+                let mut frames = if asked == 5000 { sounding } else { 0 };
+                while frames < 2000 {
+                    let out = mix_left(&engine, 256, 48_000);
+                    let sounding = out.iter().filter(|&&sample| sample != 0.0).count() as u32;
+                    if sounding == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    // The first frame that comes up from silence has a gain of almost nothing, but it counts.
+                    frames += sounding as usize;
+                }
+                let lap = Some((20_000, 150_000));
+                let expected = path(place, 200_000, lap, frames + 1)[frames];
+                assert!(
+                    (position() - f64::from(expected)).abs() < 1e-3,
+                    "kind {kind}, {asked}: {} and not {expected}",
+                    position()
+                );
+                // And this is really the place that is heard.
+                // (A stream can be late in any buffer, so this waits for a buffer that is heard to its end.)
+                let mut out = Vec::new();
+                mix_until(&engine, |mixed| {
+                    out = mixed.to_vec();
+                    out[254] != 0.0 && out[255] != 0.0
+                });
+                let ratio = out[255] / out[254];
+                let last = f64::from(ratio / (ratio - 1.0));
+                let heard = position();
+                assert!((last / heard - 1.0).abs() < 0.1, "{last}, {heard}");
+            }
+            // Times that are not times are ignored.
+            let before = position();
+            engine.seek(voice, f64::NAN);
+            engine.seek(voice, f64::INFINITY);
+            let out = mix_left(&engine, 256, 48_000);
+            let sounding = out.iter().filter(|&&sample| sample != 0.0).count();
+            assert!((position() - before - sounding as f64).abs() < 1e-3);
+            // On a bus on pause, the voice goes there at once and waits.
+            engine.set_bus_paused(BusId::MASTER, true);
+            engine.render(&mut [0.0; 1024]);
+            engine.seek(voice, time(60_000));
+            engine.render(&mut [0.0; 1024]);
+            assert_eq!(position(), 60_000.0);
+            engine.set_bus_paused(BusId::MASTER, false);
+            mix_until(&engine, |out| out[0] != 0.0);
+            assert!((60_000.0..61_000.0).contains(&position()), "{}", position());
+        }
+        assert!(seeks.load(std::sync::atomic::Ordering::Relaxed) >= 7);
+    }
+
+    #[test]
+    fn a_sound_that_is_almost_over_can_go_back_and_a_place_past_its_end_ends_it() {
+        for streamed in [false, true] {
+            let engine = AudioEngine::offline(48_000);
+            // Shorter than what the feeder decodes ahead, so the feeder comes to the end at once.
+            let voice = if streamed {
+                engine.play_stream(numbered_stream(20_000), VoicePosition::Fixed, false, 1.0)
+            } else {
+                engine.play_one_shot(numbered(20_000), VoicePosition::Fixed, 1.0)
+            };
+            let position = || {
+                let progress = engine.voice_progress(voice);
+                progress.map(|progress| progress.position * 48_000.0)
+            };
+            for _ in 0..3 {
+                mix_until(&engine, |_| position().unwrap() > 18_000.0);
+                engine.seek(voice, 0.0);
+                engine.render(&mut [0.0; 512]);
+                assert!(position().unwrap() < 1000.0);
+            }
+            assert_eq!(engine.ended_voices(), []);
+            mix_until(&engine, |_| position().unwrap() > 1000.0);
+            engine.seek(voice, 10.0);
+            mix_until(&engine, |_| !engine.is_voice_active(voice));
+            let why = engine.ended_voices()[0].why;
+            assert_eq!(why, EndReason::Finished);
+            // A voice that has ended does not come back.
+            engine.seek(voice, 0.0);
+            engine.render(&mut [0.0; 512]);
+            assert!(!engine.is_voice_active(voice));
+        }
+    }
+
+    #[test]
+    fn an_introduction_and_its_loop_are_one_sound_at_another_rate_too() {
+        // A tone of 441 Hz at 44 100 Hz: one period is 100 frames, so a loop of whole periods is the same tone for ever.
+        let tone = |n: usize| (n as f32 * std::f32::consts::TAU / 100.0).sin() * 0.5;
+        let samples: Vec<f32> = (0..44_100).map(tone).collect();
+        let playback = Playback {
+            looping: true,
+            loop_region: Some(LoopRegion {
+                start: 1025.0 / 44_100.0,
+                end: Some(9025.0 / 44_100.0),
+            }),
+            ..Playback::default()
+        };
+        for streamed in [false, true] {
+            let engine = AudioEngine::offline(48_000);
+            let samples = samples.clone();
+            if streamed {
+                engine.play_stream_with(Tone { samples, next: 0 }, playback);
+            } else {
+                let clip = Clip {
+                    samples,
+                    sample_rate: 44_100,
+                    channels: 1,
+                };
+                engine.play_clip_with(Arc::new(clip), playback);
+            }
+            let mut heard: Vec<f32> = Vec::new();
+            mix_until(&engine, |out| {
+                // A stream can start late, and then it is silent before its first frame.
+                // It can also be late later, and it then goes on from the same frame.
+                heard.extend(out.iter().filter(|&&sample| !streamed || sample != 0.0));
+                heard.len() > 40_000
+            });
+            // Four laps, each of them longer than eight thousand frames.
+            // The first frames come after silence, so they are not the tone yet.
+            let first = heard.iter().position(|&sample| sample != 0.0).unwrap();
+            let mut worst = 0.0f32;
+            for (n, &sample) in heard.iter().enumerate().skip(first + 50) {
+                // (The first frame of the tone is 0, and it is the frame before `first` or `first` itself.)
+                let near = |start: usize| {
+                    let phase = (n - start) as f64 * 441.0 / 48_000.0;
+                    ((phase * std::f64::consts::TAU).sin() * 0.5) as f32 - sample
+                };
+                worst = worst.max(near(first).abs().min(near(first - first.min(1)).abs()));
+            }
+            // A clip is stretched to a whole number of frames, which moves it by less than one frame in a lap.
+            let allowed = if streamed { 1e-3 } else { 0.1 };
+            assert!(worst < allowed, "streamed {streamed}: {worst}");
+            // And there is no jump anywhere: the tone never changes by more than its steepest slope.
+            let steepest = 0.5 * std::f32::consts::TAU * 441.0 / 48_000.0;
+            let jump = heard[first + 50..]
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .fold(0.0, f32::max);
+            assert!(jump < 1.02 * steepest, "{jump}, {steepest}");
+        }
     }
 
     /// Mixes until `done` returns true for the last frame of a buffer in which something was heard (see [`last_frame`]).

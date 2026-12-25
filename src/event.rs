@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::bus::BusId;
 use crate::clip::Clip;
+use crate::cue::LoopRegion;
 use crate::error::AudioError;
 use crate::mixer::VoiceSend;
 use crate::spatial::Attenuation;
@@ -162,6 +163,10 @@ pub struct Event {
     /// Whether an instance starts again each time it ends, until it is stopped.
     /// By default, an instance does not start again.
     pub looping: bool,
+    /// For an event that loops, the part of its sounds that repeats, if it is not the whole sound: `None` by default.
+    /// This is for music that has an introduction (see [`LoopRegion`]).
+    /// The same region is used for each sound of the event.
+    pub loop_region: Option<LoopRegion>,
     /// How much the instances of the event matter when not every voice can be heard.
     /// The default is [`Priority::NORMAL`].
     pub priority: Priority,
@@ -198,6 +203,7 @@ impl Event {
             pitch: 1.0,
             pitch_variation: 0.0,
             looping: false,
+            loop_region: None,
             priority: Priority::NORMAL,
             limit: None,
             fade_in: 0.0,
@@ -242,6 +248,7 @@ pub(crate) struct Shot {
     /// The pitch as it was chosen, before any parameter changes it.
     pub pitch: f32,
     pub looping: bool,
+    pub loop_region: Option<LoopRegion>,
     pub priority: Priority,
     /// The sound that the instances of the event count as, for the limit of the event.
     pub sound: Sound,
@@ -387,6 +394,7 @@ impl Events {
             gain,
             pitch: event.pitch * 2f32.powf(bend / 12.0),
             looping: event.looping,
+            loop_region: event.loop_region,
             priority: event.priority,
             sound: Sound {
                 key: entry.key,

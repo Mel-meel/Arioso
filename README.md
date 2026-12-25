@@ -39,6 +39,10 @@ The other systems that `cpal` reaches should work, but the crate was not tested 
 - **Ends of sounds**: the engine tells the game which sounds have ended since the last time it asked, and why.
   A sound can have played to its end, or it was stopped, or it was cut off for a sound that matters more, or it never played.
   So a game can say one line of a dialogue after another.
+- **Any place in a sound**: a sound can start from its middle, and go to another place while it plays.
+  So music goes on from the place where it was when the player comes back.
+  This is exact to one frame, also for Ogg Vorbis that is decoded while it plays.
+- **Loops with an introduction**: a sound plays its introduction one time, and then repeats only the part between two points, with no gap.
 - **Progress of a sound**: the engine says how far a sound has come and how long it is, for subtitles, lips or the bar of a music player.
   This also works for music that is decoded while it plays, and for music that loops.
 - **Buses**: the engine mixes sounds through a graph of sub-mixes ("music", "effects", ...).

@@ -22,10 +22,20 @@
 use super::bitreader::{BitReader, ilog};
 use crate::error::AudioError;
 
+pub const TOO_MANY_VALUES: &str = "the codebooks hold more than any encoder writes";
+
 const SYNC_PATTERN: u32 = 0x0056_4342;
+
+/// The most values that the codebooks of one stream hold together, where each entry counts for one value or for each of its dimensions.
+/// The codebooks of the libvorbis streams that were measured, from 8 kHz to 192 kHz, hold 64 000 values at most.
+/// A few bytes can name millions of entries, and a header can name 256 codebooks.
+/// Without this limit, a header of three kilobytes would take gigabytes of memory and minutes of time.
+pub const MAX_CODEBOOK_VALUES: usize = 1 << 20;
 
 #[derive(Debug)]
 pub struct Codebook {
+    /// What this codebook counts for (see [`MAX_CODEBOOK_VALUES`]).
+    pub values: usize,
     pub dimensions: usize,
     huffman: Huffman,
     /// The VQ lookup table, with one real-valued vector of `dimensions` values per entry, one after another, if this codebook has one (`lookup_type` 1 or 2 in the bitstream).
@@ -51,6 +61,10 @@ impl Codebook {
             return Err(AudioError::MalformedVorbisHeader(
                 "codebook dimensions x entries is implausibly large",
             ));
+        }
+        let values = entries * dimensions.max(1);
+        if values > MAX_CODEBOOK_VALUES {
+            return Err(AudioError::MalformedVorbisHeader(TOO_MANY_VALUES));
         }
         let ordered = r.read_bit()?;
 
@@ -113,6 +127,7 @@ impl Codebook {
         };
 
         Ok(Codebook {
+            values,
             dimensions,
             huffman,
             vq_lookup,
@@ -742,12 +757,12 @@ mod tests {
         assert!(assign_codewords(&[Some(1), None, Some(2), None, Some(2)]).is_ok());
     }
 
-    /// In the past, twelve bytes of header became a table of four million codewords.
+    /// In the past, twelve bytes of header became a table of a million codewords.
     /// For the largest count that the format can state, the table had sixteen million codewords, which is a few hundred megabytes.
     /// The reason is that an ordered length list names any number of entries in one field.
     #[test]
     fn a_few_bytes_cannot_claim_millions_of_codewords() {
-        let entries: u32 = (1 << 22) - 1;
+        let entries: u32 = (1 << 20) - 1;
         let mut w = BitWriter::new();
         w.write(SYNC_PATTERN, 24);
         w.write(0, 16); // The number of dimensions.

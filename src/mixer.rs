@@ -51,6 +51,7 @@ use std::time::Instant;
 
 use crate::bus::{BLOCK_FRAMES, Bus, BusError, BusId, BusTable, Buses, Flow, Gate, MAX_BUSES};
 use crate::clip::Clip;
+use crate::cue::{LoopRegion, frame_at};
 use crate::downmix::{fold, stereo_gains};
 use crate::effect::{Effect, EffectError, EffectId, EffectTable, Processor, Unit};
 use crate::emitter::{EmitterId, Emitters};
@@ -61,7 +62,7 @@ use crate::parameter::{
     BindingId, Curve, ParameterError, ParameterId, Parameters, Setting, Target,
 };
 use crate::profile::{EventProfile, Meters, ParameterProfile, Profile};
-use crate::progress::{Following, SharedPlayhead, VoiceProgress};
+use crate::progress::{Following, SharedPlace, VoiceProgress};
 use crate::resample::Kernel;
 use crate::space::{Position, Velocity};
 use crate::spatial::{
@@ -147,6 +148,12 @@ pub struct Playback {
     /// Whether the sound starts again each time it ends, until it is stopped.
     /// By default it does not.
     pub looping: bool,
+    /// For a sound that loops, the part that repeats, if it is not the whole sound: `None` by default.
+    /// This is for a sound that has an introduction (see [`LoopRegion`]).
+    pub loop_region: Option<LoopRegion>,
+    /// The place in the sound that it starts from, in seconds from the start of the recording: 0 by default.
+    /// A sound that starts from its middle can start with a click, and a short `fade_in` prevents this.
+    pub start: f64,
     /// How much the sound matters when not every voice can be heard: [`Priority::NORMAL`] by default.
     pub priority: Priority,
     /// How many times faster the sound is played than it was recorded, and so how much higher the sound is heard.
@@ -176,6 +183,8 @@ impl Default for Playback {
             position: VoicePosition::Fixed,
             gain: 1.0,
             looping: false,
+            loop_region: None,
+            start: 0.0,
             priority: Priority::NORMAL,
             pitch: 1.0,
             fade_in: 0.0,
@@ -275,6 +284,8 @@ pub enum AudioCommand {
     /// Fades a voice out over this number of seconds, and stops the voice at the end of the fade.
     FadeOut(VoiceId, f32),
     Stop(VoiceId),
+    /// Makes a voice go on from another place in its sound, in seconds.
+    Seek(VoiceId, f64),
     SetVoicePosition(VoiceId, Position),
     SetVoiceGain(VoiceId, f32),
     SetVoicePriority(VoiceId, Priority),
@@ -367,16 +378,79 @@ impl AudioCommand {
 /// A command on its way to the audio thread.
 struct Queued {
     command: AudioCommand,
-    /// Where the mixer writes how far the voice has come, if the command starts a voice.
-    playhead: Option<SharedPlayhead>,
+    /// For a command that starts a voice.
+    cued: Option<Cued>,
+}
+
+/// Where a voice starts in its sound, and which part of the sound it repeats.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Cue {
+    /// In seconds.
+    /// For a stream, the stream already starts from there (see `crate::stream`), and this only says where it is.
+    pub start: f64,
+    /// For a clip that loops: the first frame of the part that repeats, and the frame after its last frame.
+    /// `None` is the whole clip.
+    pub region: Option<(usize, usize)>,
+}
+
+/// What a voice that starts gets from the control, in addition to its command.
+struct Cued {
+    cue: Cue,
+    /// Where the mixer writes how far the voice has come.
+    place: SharedPlace,
 }
 
 /// Where the audio of a voice comes from.
 enum Source {
     /// A clip that is held completely in memory.
-    Clip { clip: Arc<Clip>, looping: bool },
+    Clip { clip: Arc<Clip>, lap: Option<Lap> },
     /// Audio that is decoded while it plays.
     Stream(StreamReader),
+}
+
+/// The part of a clip that repeats.
+/// The range holds at least one frame, and nothing past the end of the clip, unless the clip is empty.
+#[derive(Debug, Clone, Copy)]
+struct Lap {
+    start: usize,
+    /// The frame after the last frame.
+    end: usize,
+    /// The voice has already gone back to `start`.
+    /// The frame before `start` is then the last frame before `end`, and no longer the end of the introduction.
+    repeated: bool,
+}
+
+impl Lap {
+    /// Brings a playhead that is past the end back into the lap.
+    /// This works for any number of laps.
+    fn wrap(&mut self, playhead: f64) -> f64 {
+        let start = self.start as f64;
+        self.repeated = true;
+        start + (playhead - start) % (self.end - self.start) as f64
+    }
+
+    /// The frame of the clip that is heard at `index`, which can be outside of the lap.
+    /// Returns `None` before the start of the introduction.
+    fn frame(&self, index: isize) -> Option<usize> {
+        let (start, end) = (self.start as isize, self.end as isize);
+        if index >= end || (index < start && (self.repeated || start == 0)) {
+            return Some((start + (index - start).rem_euclid(end - start)) as usize);
+        }
+        usize::try_from(index).ok()
+    }
+}
+
+/// A voice that goes to another place in its sound.
+/// The voice first fades out where it is, over one block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Jump {
+    /// The voice is still fading out.
+    /// It will go to this place, in seconds.
+    Leaving(f64),
+    /// The voice waits for its stream to come to this place.
+    Arriving(f64),
+    /// The stream is at the place, and the voice waits until it has enough frames to play.
+    Filling,
 }
 
 struct Voice {
@@ -406,8 +480,18 @@ struct Voice {
     /// The playhead of a clip wraps around when the clip loops.
     /// The playhead of a stream only grows.
     playhead: f64,
-    /// Where the mixer writes the playhead at the end of each buffer, for the control.
-    shared_playhead: Option<SharedPlayhead>,
+    /// For a stream: a playhead, and the place in the source that it stands for, in seconds.
+    /// The playhead goes on from there at the rate of the stream.
+    origin: (f64, f64),
+    /// The voice is going to another place in its sound.
+    jump: Option<Jump>,
+    /// The voice was heard before it left for another place, and it has not been heard since.
+    /// So it keeps its place among the voices that are heard, and no other voice takes this place while it is silent for a moment.
+    returning: bool,
+    /// The voice is about to fade in, and it waits in this block because its stream has no frames yet.
+    late: bool,
+    /// Where the mixer writes the place of the voice at the end of each buffer, for the control.
+    shared_place: Option<SharedPlace>,
     /// The left and right gains (voice gain multiplied by panning) at the end of the previous buffer.
     /// The value is `None` until the voice has been mixed one time.
     /// Each buffer moves smoothly from these gains to its own gains, see [`DECLICK_SECONDS`].
@@ -734,9 +818,9 @@ fn mix_source(
     output: &mut Output,
 ) -> bool {
     match source {
-        Source::Clip { clip, looping } => mix_clip(
+        Source::Clip { clip, lap } => mix_clip(
             clip,
-            *looping,
+            lap,
             playhead,
             speed,
             kernel,
@@ -778,7 +862,11 @@ impl Voice {
             started: 0,
             fresh: true,
             playhead: 0.0,
-            shared_playhead: None,
+            origin: (0.0, 0.0),
+            jump: None,
+            returning: false,
+            late: false,
+            shared_place: None,
             // A voice that fades in does start from silence.
             settled_gains: (fade != Fade::NONE).then_some((0.0, 0.0)),
             target: (0.0, 0.0),
@@ -810,6 +898,86 @@ impl Voice {
     /// So a sound that is started at the moment of a pause starts when the pause ends, from its first frame.
     fn waits(&self, flow: Flow) -> bool {
         flow == Flow::Frozen || (self.fresh && flow == Flow::Stopping)
+    }
+
+    /// Puts the voice where `cue` says, before its first block.
+    fn cue(&mut self, cue: Cue) {
+        match &mut self.source {
+            Source::Clip { clip, lap } => {
+                if let (Some(lap), Some((start, end))) = (lap.as_mut(), cue.region) {
+                    (lap.start, lap.end) = (start, end);
+                }
+                self.playhead = clip_place(clip, lap.as_mut(), cue.start);
+            }
+            Source::Stream(_) => self.origin = (0.0, cue.start),
+        }
+    }
+
+    /// Goes to the place `seconds` in the sound.
+    /// Nobody hears the voice at this moment.
+    /// A stream first has to decode this place, and the voice waits for it.
+    fn jump_to(&mut self, seconds: f64) {
+        match &mut self.source {
+            Source::Clip { clip, lap } => {
+                if let Some(lap) = lap {
+                    lap.repeated = false;
+                }
+                self.playhead = clip_place(clip, lap.as_mut(), seconds);
+                self.jump = None;
+            }
+            Source::Stream(reader) => {
+                reader.seek(seconds);
+                self.jump = Some(Jump::Arriving(seconds));
+            }
+        }
+        self.heard = false;
+        if !self.fresh {
+            // The voice glides in at the new place, so there is no click.
+            self.settled_gains = Some((0.0, 0.0));
+            self.send_settled = Some((0.0, 0.0));
+            self.leaving = None;
+        }
+    }
+
+    /// Ends the wait of [`Jump::Arriving`] if the stream has come to the place, and the wait of [`Jump::Filling`] if there is enough to play.
+    fn arrive(&mut self) {
+        if let (Some(Jump::Arriving(seconds)), Source::Stream(reader)) =
+            (self.jump, &mut self.source)
+        {
+            if let Some(first) = reader.arrived() {
+                self.playhead = first as f64;
+                self.origin = (self.playhead, seconds);
+                self.jump = Some(Jump::Filling);
+            }
+        }
+        if let (Some(Jump::Filling), Source::Stream(reader)) = (self.jump, &self.source) {
+            if reader.is_ready() {
+                self.jump = None;
+            }
+        }
+    }
+
+    /// Whether the voice is about to start with a fade in, and its stream has no frames yet.
+    /// The fade waits with the voice, or a part of it would pass in silence and the sound would start in the middle of the fade.
+    fn is_late(&self) -> bool {
+        self.fresh
+            && self.fade.per_second > 0.0
+            && !self.stopping
+            && matches!(&self.source, Source::Stream(reader) if !reader.is_ready())
+    }
+
+    /// The place that the voice has reached in its sound, in seconds.
+    /// A voice that is going to another place is already told as there.
+    /// For a stream that loops, the laps are not taken off.
+    fn place(&self) -> f64 {
+        if let Some(Jump::Leaving(seconds) | Jump::Arriving(seconds)) = self.jump {
+            return seconds;
+        }
+        let (rate, (from, seconds)) = match &self.source {
+            Source::Clip { clip, .. } => (clip.sample_rate, (0.0, 0.0)),
+            Source::Stream(reader) => (reader.sample_rate(), self.origin),
+        };
+        seconds + (self.playhead - from) / f64::from(rate.max(1))
     }
 
     /// Why the mixer sent this voice back.
@@ -914,7 +1082,8 @@ pub struct Mixer {
 /// What an instance of an event plays, ready for the mixer.
 /// This is either the clip that the event selected, at the rate of the device, or the stream that the instance opened, with the feeder of the stream running.
 pub(crate) enum Playing {
-    Clip(Arc<Clip>),
+    /// With the part of the clip that repeats, if the clip loops (see [`Cue::region`]).
+    Clip(Arc<Clip>, Option<(usize, usize)>),
     Stream(StreamReader),
 }
 
@@ -979,20 +1148,29 @@ impl MixerControl {
     /// In that case, the command is kept here and sent with a later command.
     /// Among the kept commands, a command that only sets a value replaces a command that sets the same value, because only the last one can matter.
     /// The render thread sends the pose of the listener every frame, and these commands must not accumulate without limit behind a device that went away.
-    pub fn queue(&mut self, mut command: AudioCommand) {
+    pub fn queue(&mut self, command: AudioCommand) {
+        self.queue_cued(command, Cue::default());
+    }
+
+    /// Sends a command that starts a voice at the place that `cue` says (see [`MixerControl::queue`]).
+    pub fn queue_cued(&mut self, mut command: AudioCommand, cue: Cue) {
         self.collect();
         if self.detached {
             return;
         }
         let started = match &command {
-            AudioCommand::Play { id, clip, .. } => Some((*id, Following::clip(clip))),
-            AudioCommand::PlayStream { id, reader, .. } => Some((*id, Following::stream(reader))),
+            AudioCommand::Play { id, clip, .. } => {
+                Some((*id, Following::clip(clip, cue.region, cue.start)))
+            }
+            AudioCommand::PlayStream { id, reader, .. } => {
+                Some((*id, Following::stream(reader, cue.start)))
+            }
             _ => None,
         };
-        let playhead = started.map(|(id, following)| {
-            let playhead = following.playhead();
+        let cued = started.map(|(id, following)| {
+            let place = following.place();
             self.live.insert(id, following);
-            playhead
+            Cued { cue, place }
         });
         // A voice for a bus that no longer exists plays into the master.
         if let AudioCommand::Play { bus, .. } | AudioCommand::PlayStream { bus, .. } = &mut command
@@ -1017,7 +1195,8 @@ impl MixerControl {
             | (AudioCommand::SetAttenuation(_), AudioCommand::SetAttenuation(_))
             | (AudioCommand::SetOcclusion(_), AudioCommand::SetOcclusion(_))
             | (AudioCommand::SetObstruction(_), AudioCommand::SetObstruction(_)) => true,
-            (AudioCommand::SetVoicePosition(a, _), AudioCommand::SetVoicePosition(b, _))
+            (AudioCommand::Seek(a, _), AudioCommand::Seek(b, _))
+            | (AudioCommand::SetVoicePosition(a, _), AudioCommand::SetVoicePosition(b, _))
             | (AudioCommand::SetVoiceVelocity(a, _), AudioCommand::SetVoiceVelocity(b, _))
             | (AudioCommand::SetVoiceOcclusion(a, _), AudioCommand::SetVoiceOcclusion(b, _))
             | (AudioCommand::SetVoiceObstruction(a, _), AudioCommand::SetVoiceObstruction(b, _))
@@ -1055,7 +1234,7 @@ impl MixerControl {
             .rposition(|kept| kept.command.reuses_slots())
             .map_or(0, |index| index + 1);
         let superseded = self.backlog.iter().skip(recent).position(supersedes);
-        let queued = Queued { command, playhead };
+        let queued = Queued { command, cued };
         match superseded {
             Some(index) => self.backlog[recent + index] = queued,
             None => self.backlog.push_back(queued),
@@ -1482,8 +1661,12 @@ impl MixerControl {
         let own = self.emitters.own(emitter);
         let gain = shot.gain * self.parameters.factor_with(Target::EventGain(event), own);
         let pitch = shot.pitch * self.parameters.factor_with(Target::EventPitch(event), own);
+        let mut cue = Cue::default();
+        if let Playing::Clip(_, region) = &playing {
+            cue.region = *region;
+        }
         let command = match playing {
-            Playing::Clip(clip) => AudioCommand::Play {
+            Playing::Clip(clip, _) => AudioCommand::Play {
                 id: voice,
                 clip,
                 position,
@@ -1525,7 +1708,7 @@ impl MixerControl {
             };
             self.instances.insert(voice, instance);
         }
-        self.queue(command);
+        self.queue_cued(command, cue);
     }
 
     /// Makes the command that tells `voice`, an instance of an event, the current result of `target` for this voice.
@@ -2048,11 +2231,34 @@ fn between(frames: [(f32, f32); 4], along: f32) -> (f32, f32) {
     (curve(a.0, b.0, c.0, d.0), curve(a.1, b.1, c.1, d.1))
 }
 
+/// The frame of a clip that is heard at `index`, which can be before the first frame or after the last frame.
+/// A clip that loops continues from the other end of its lap.
+/// In the other cases, there is nothing there.
+fn frame_of(index: isize, lap: &Option<Lap>, frame_count: usize) -> Option<usize> {
+    match lap {
+        Some(lap) => lap.frame(index),
+        None => usize::try_from(index)
+            .ok()
+            .filter(|&index| index < frame_count),
+    }
+}
+
+/// The playhead for the place `seconds` in `clip`.
+/// A place past the end of a loop is a place in a later lap.
+/// In another clip, a place past the end is the end, whatever the time is, so that the arithmetic on the frames around it cannot overflow.
+fn clip_place(clip: &Clip, lap: Option<&mut Lap>, seconds: f64) -> f64 {
+    let frame = frame_at(seconds, clip.sample_rate) as f64;
+    match lap {
+        Some(lap) if frame >= lap.end as f64 && lap.end > lap.start => lap.wrap(frame),
+        _ => frame.min(clip.frame_count() as f64),
+    }
+}
+
 /// Mixes one buffer of a clip voice.
 /// The return value says if the voice has finished.
 fn mix_clip(
     clip: &Clip,
-    looping: bool,
+    lap: &mut Option<Lap>,
     playhead: &mut f64,
     speed: &mut Speed,
     kernel: &Kernel,
@@ -2060,7 +2266,8 @@ fn mix_clip(
     output: &mut Output,
 ) -> bool {
     let clip_channels = clip.channels as usize;
-    let frame_count = clip.frame_count();
+    // The frame where the voice ends, or where it goes back.
+    let frame_count = lap.map_or(clip.frame_count(), |lap| lap.end);
     // A clip with a sample rate of 0 cannot play.
     // The playhead would never leave the first frame.
     // A one-shot voice would keep the level of that frame for ever.
@@ -2074,7 +2281,7 @@ fn mix_clip(
         // A voice that plays as it was recorded is by far the most common kind.
         // With a separate function, the compiler builds the common kind as if the other kind did not exist.
         // So the common kind pays no cost for the other kind.
-        return mix_bent_clip(clip, looping, playhead, speed, step, output);
+        return mix_bent_clip(clip, lap, playhead, speed, step, output);
     }
 
     // A mono clip feeds both output channels equally, before panning.
@@ -2083,13 +2290,9 @@ fn mix_clip(
     // An index outside the clip wraps around for a loop.
     // In the other cases, an index outside the clip gives silence.
     let gains = stereo_gains(clip_channels);
-    let frame_at = |index: isize| -> (f32, f32) {
-        let index = if looping {
-            index.rem_euclid(frame_count as isize) as usize
-        } else if index < 0 || index >= frame_count as isize {
+    let frame_at = |index: isize, lap: &Option<Lap>| -> (f32, f32) {
+        let Some(index) = frame_of(index, lap, frame_count) else {
             return (0.0, 0.0);
-        } else {
-            index as usize
         };
         let frame = &clip.samples[index * clip_channels..(index + 1) * clip_channels];
         fold(gains, frame.iter().copied())
@@ -2098,9 +2301,9 @@ fn mix_clip(
     for frame in 0..output.frames() {
         let base = *playhead as isize;
         let stereo = if step == 1.0 {
-            frame_at(base)
+            frame_at(base, lap)
         } else {
-            kernel.interpolate(playhead.fract(), step, |k| frame_at(base + k))
+            kernel.interpolate(playhead.fract(), step, |k| frame_at(base + k, lap))
         };
         output.add(frame, stereo);
 
@@ -2110,11 +2313,10 @@ fn mix_clip(
         // Otherwise the voice would stay until one more `fill_buffer` call finds that the playhead is already at the end.
         *playhead += step;
         if *playhead as usize >= frame_count {
-            if looping {
-                *playhead -= frame_count as f64;
-            } else {
+            let Some(lap) = lap else {
                 return true;
-            }
+            };
+            *playhead = lap.wrap(*playhead);
         }
     }
     false
@@ -2127,14 +2329,14 @@ fn mix_clip(
 #[inline(never)]
 fn mix_bent_clip(
     clip: &Clip,
-    looping: bool,
+    lap: &mut Option<Lap>,
     playhead: &mut f64,
     speed: &mut Speed,
     ratio: f64,
     output: &mut Output,
 ) -> bool {
     let clip_channels = clip.channels as usize;
-    let frame_count = clip.frame_count();
+    let frame_count = lap.map_or(clip.frame_count(), |lap| lap.end);
     let gains = stereo_gains(clip_channels);
     let inside = |index: usize| -> (f32, f32) {
         let frame = &clip.samples[index * clip_channels..(index + 1) * clip_channels];
@@ -2143,21 +2345,19 @@ fn mix_bent_clip(
     // This works as in `mix_clip`.
     // For a loop, an index past one end of the clip continues from the other end.
     // In the other cases, an index past an end gives silence.
-    let frame_at = |index: isize| -> (f32, f32) {
-        if looping {
-            inside(index.rem_euclid(frame_count as isize) as usize)
-        } else if index < 0 || index >= frame_count as isize {
-            (0.0, 0.0)
-        } else {
-            inside(index as usize)
-        }
+    let frame_at = |index: isize, lap: &Option<Lap>| -> (f32, f32) {
+        frame_of(index, lap, frame_count).map_or((0.0, 0.0), inside)
     };
 
     for frame in 0..output.frames() {
         // The four frames around the playhead.
         // When none of the four frames is past an end of the clip, the code takes the frames directly from the clip.
         let base = *playhead as isize;
-        let around = if base >= 1 && base + 2 < frame_count as isize {
+        let first = match lap {
+            Some(lap) if lap.repeated => lap.start as isize,
+            _ => 0,
+        };
+        let around = if base > first && base + 2 < frame_count as isize {
             let base = base as usize;
             [
                 inside(base - 1),
@@ -2167,21 +2367,20 @@ fn mix_bent_clip(
             ]
         } else {
             [
-                frame_at(base - 1),
-                frame_at(base),
-                frame_at(base + 1),
-                frame_at(base + 2),
+                frame_at(base - 1, lap),
+                frame_at(base, lap),
+                frame_at(base + 1, lap),
+                frame_at(base + 2, lap),
             ]
         };
         output.add(frame, between(around, playhead.fract() as f32));
 
         *playhead += ratio * speed.advance();
         if *playhead as usize >= frame_count {
-            if !looping {
+            let Some(lap) = lap else {
                 return true;
-            }
-            // This works for any number of times that one step takes the playhead around the loop.
-            *playhead %= frame_count as f64;
+            };
+            *playhead = lap.wrap(*playhead);
         }
     }
     false
@@ -2282,18 +2481,18 @@ fn skip(
     // A voice that is not heard reaches its target pitch at once.
     speed.settle();
     match source {
-        Source::Clip { clip, looping } => {
-            let frame_count = clip.frame_count();
+        Source::Clip { clip, lap } => {
+            let frame_count = lap.map_or(clip.frame_count(), |lap| lap.end);
             if clip.channels == 0 || frame_count == 0 || clip.sample_rate == 0 {
                 return true;
             }
             let step = clip.sample_rate as f64 / device_sample_rate as f64 * speed.now;
             *playhead += frames as f64 * step;
             if *playhead as usize >= frame_count {
-                if !*looping {
+                let Some(lap) = lap else {
                     return true;
-                }
-                *playhead %= frame_count as f64;
+                };
+                *playhead = lap.wrap(*playhead);
             }
             false
         }
@@ -2394,7 +2593,7 @@ impl Mixer {
             let way_back = self.retired.room() > 0;
             let voices_full = self.voices.len() >= MAX_VOICES;
             let buses = &self.buses;
-            let Some(Queued { command, playhead }) = self.commands.pop_if(|queued| {
+            let Some(Queued { command, cued }) = self.commands.pop_if(|queued| {
                 way_back
                     || match &queued.command {
                         AudioCommand::Play { .. } | AudioCommand::PlayStream { .. } => !voices_full,
@@ -2407,11 +2606,11 @@ impl Mixer {
             }) else {
                 break;
             };
-            self.apply(command, playhead);
+            self.apply(command, cued);
         }
     }
 
-    fn apply(&mut self, command: AudioCommand, shared_playhead: Option<SharedPlayhead>) {
+    fn apply(&mut self, command: AudioCommand, cued: Option<Cued>) {
         match command {
             AudioCommand::Play {
                 id,
@@ -2442,9 +2641,12 @@ impl Mixer {
                     obstruction,
                     send,
                 };
-                let mut voice = Voice::new(id, Source::Clip { clip, looping }, start);
-                voice.shared_playhead = shared_playhead;
-                self.start(voice);
+                let lap = looping.then(|| Lap {
+                    start: 0,
+                    end: clip.frame_count(),
+                    repeated: false,
+                });
+                self.start_cued(Voice::new(id, Source::Clip { clip, lap }, start), cued);
             }
             AudioCommand::PlayStream {
                 id,
@@ -2474,9 +2676,7 @@ impl Mixer {
                     obstruction,
                     send,
                 };
-                let mut voice = Voice::new(id, Source::Stream(reader), start);
-                voice.shared_playhead = shared_playhead;
-                self.start(voice);
+                self.start_cued(Voice::new(id, Source::Stream(reader), start), cued);
             }
             AudioCommand::FadeOut(id, seconds) => {
                 // On a bus that is held, time does not pass, so a fade would only start when the bus goes on.
@@ -2498,6 +2698,22 @@ impl Mixer {
                 // That call is the same call that applies this command.
                 if let Some(v) = self.voice_mut(id) {
                     v.stopping = true;
+                }
+            }
+            AudioCommand::Seek(id, seconds) => {
+                // The mixer cuts a voice off only where nobody hears the cut: on a bus that is held, or before the voice was ever heard.
+                // A bus that was put on pause since the last block is still heard, so this looks at how the bus ran in the last block.
+                let held = self
+                    .voice_mut(id)
+                    .map(|v| v.bus)
+                    .is_some_and(|bus| self.buses.flow(bus).held());
+                if let Some(v) = self.voice_mut(id) {
+                    v.returning |= v.heard;
+                    if held || !v.heard {
+                        v.jump_to(seconds);
+                    } else {
+                        v.jump = Some(Jump::Leaving(seconds));
+                    }
                 }
             }
             AudioCommand::SetVoicePosition(id, pos) => {
@@ -2642,6 +2858,15 @@ impl Mixer {
             .filter(|voice| voice.id == id)
     }
 
+    /// Adds a voice to the voices that play, at the place in its sound that `cued` says.
+    fn start_cued(&mut self, mut voice: Voice, cued: Option<Cued>) {
+        if let Some(Cued { cue, place }) = cued {
+            voice.cue(cue);
+            voice.shared_place = Some(place);
+        }
+        self.start(voice);
+    }
+
     /// Adds a voice to the voices that play.
     /// When [`MAX_VOICES`] voices play already, the new voice takes the place of the least important voice, if that voice is less important than the new voice.
     /// Otherwise the mixer refuses the new voice.
@@ -2761,8 +2986,8 @@ impl Mixer {
         }
         self.heard.store(mixed, Ordering::Relaxed);
         for voice in &self.voices {
-            if let Some(shared) = &voice.shared_playhead {
-                shared.write(voice.playhead);
+            if let Some(shared) = &voice.shared_place {
+                shared.write(voice.place());
             }
         }
         self.retire_finished();
@@ -2815,6 +3040,7 @@ impl Mixer {
         self.ranking.clear();
         for (index, voice) in self.voices.iter_mut().enumerate() {
             voice.admitted = false;
+            voice.late = false;
             if voice.finished {
                 // This voice has been finished since an earlier block.
                 // Either the return queue was full and the voice stayed here, or the voice ended in the middle of this buffer.
@@ -2824,6 +3050,11 @@ impl Mixer {
             // A voice that has not started yet stays a voice that has not started yet, so the second pass over the voices also finds that it waits.
             let flow = self.buses.flow(voice.bus);
             if voice.waits(flow) {
+                continue;
+            }
+            voice.arrive();
+            voice.late = voice.is_late();
+            if voice.late {
                 continue;
             }
             // On a bus that stops, the voice only moves through the first frames of the block.
@@ -2915,19 +3146,21 @@ impl Mixer {
                     priority: voice.priority,
                     audibility: voice.audibility,
                     // A voice that has only just started does not count as a voice that was left out.
-                    heard: voice.heard || voice.fresh,
+                    heard: voice.heard || voice.fresh || voice.returning,
                     started: voice.started,
                     bus: self.buses.resolve(voice.bus),
                     sound: voice.sound,
                 });
             }
             voice.fresh = false;
+            voice.returning &= voice.jump.is_some();
         }
         // ...and among the candidates, the limits of the buses leave room for these voices (see `crate::voices`).
         let voices = &mut self.voices;
         self.ranking.admit(&self.buses, |index| {
             if let Some(voice) = voices.get_mut(index as usize) {
-                voice.admitted = true;
+                // A voice that is going to another place keeps its place among the voices that are heard, but it is silent.
+                voice.admitted = voice.jump.is_none();
             }
         });
 
@@ -2956,6 +3189,13 @@ impl Mixer {
                 // A voice that was asked to stop has nothing to fade out, because nobody hears it.
                 voice.finished = voice.stopping;
                 voice.paused = true;
+                // The bus has come down to silence, so the voice can go to its new place now.
+                if let Some(Jump::Leaving(seconds)) = voice.jump {
+                    voice.jump_to(seconds);
+                }
+                continue;
+            }
+            if voice.late {
                 continue;
             }
             if std::mem::take(&mut voice.paused) && flow != Flow::Starting {
@@ -2975,16 +3215,23 @@ impl Mixer {
                 // But if the voice was asked to stop, or has faded out, there is nothing to wait for.
                 // A fade continues on a voice that is not heard as it would on a voice that is heard.
                 voice.fade.advance(span, device_sample_rate);
+                // A voice that is going to another place does not move forward in this block.
+                // So the sound is heard from exactly that place, in a later block.
+                let waits = voice.jump.is_some();
+                if let Some(Jump::Leaving(seconds)) = voice.jump {
+                    voice.jump_to(seconds);
+                }
                 voice.finished = voice.stopping
                     || voice.fade.over()
-                    || skip(
-                        &mut voice.source,
-                        &mut voice.playhead,
-                        &mut voice.speed,
-                        span,
-                        &self.kernel,
-                        device_sample_rate,
-                    );
+                    || !waits
+                        && skip(
+                            &mut voice.source,
+                            &mut voice.playhead,
+                            &mut voice.speed,
+                            span,
+                            &self.kernel,
+                            device_sample_rate,
+                        );
                 // When the voice is heard again, it will start from silence and glide in.
                 // A sound that starts in its middle at its full gain makes a click.
                 voice.settled_gains = Some((0.0, 0.0));
@@ -3148,6 +3395,8 @@ impl Mixer {
             // Set the values to the targets of the block, exact to the bit.
             voice.dulling.pace = voice.dulling.target;
             voice.send_dulling.pace = voice.send_dulling.target;
+            // A voice that leaves for another place has not ended, even if its sound ends while it fades out.
+            ended &= voice.jump.is_none();
             voice.finished = ended || voice.stopping || voice.fade.over();
             voice.heard = voice.admitted;
             mixed += 1;
@@ -4822,7 +5071,7 @@ mod tests {
     fn post(mixer: &mut TestMixer, event: EventId) -> VoiceId {
         let voice = VoiceId::new();
         if let Some(shot) = mixer.control.draw_event(event) {
-            let clip = Playing::Clip(shot.clip());
+            let clip = Playing::Clip(shot.clip(), None);
             mixer
                 .control
                 .start_instance(voice, event, shot, clip, VoicePosition::Fixed, None);
@@ -5111,7 +5360,7 @@ mod tests {
             return voice;
         };
         if let Some(shot) = mixer.control.draw_event(event) {
-            let clip = Playing::Clip(shot.clip());
+            let clip = Playing::Clip(shot.clip(), None);
             mixer
                 .control
                 .start_instance(voice, event, shot, clip, position, Some(emitter));
@@ -5448,7 +5697,7 @@ mod tests {
 
         let voice = VoiceId::new();
         let shot = control.draw_event(event).expect("an event with a clip");
-        let clip = Playing::Clip(shot.clip());
+        let clip = Playing::Clip(shot.clip(), None);
         let at = VoicePosition::Spatial(Position::ZERO);
         control.start_instance(voice, event, shot, clip, at, Some(car));
         control.stop_emitter(car);
@@ -5584,7 +5833,7 @@ mod tests {
         // There is nobody to play the sound to, so the instance is not even tracked.
         let voice = VoiceId::new();
         let shot = control.draw_event(event).expect("an event with a clip");
-        let clip = Playing::Clip(shot.clip());
+        let clip = Playing::Clip(shot.clip(), None);
         control.start_instance(voice, event, shot, clip, VoicePosition::Fixed, None);
         control.set_voice_gain(voice, 0.5);
         control.stop_event(event);
@@ -5664,7 +5913,7 @@ mod tests {
                 };
                 let queued = Queued {
                     command,
-                    playhead: None,
+                    cued: None,
                 };
                 assert!(mixer.control.commands.push(queued).is_ok());
                 left -= 1;
@@ -6336,7 +6585,7 @@ mod tests {
                 };
                 let queued = Queued {
                     command,
-                    playhead: None,
+                    cued: None,
                 };
                 assert!(mixer.control.commands.push(queued).is_ok());
                 left -= 1;
@@ -6348,7 +6597,7 @@ mod tests {
             let command = AudioCommand::RemoveEffect { bus, id };
             let queued = Queued {
                 command,
-                playhead: None,
+                cued: None,
             };
             assert!(mixer.control.commands.push(queued).is_ok());
         }
@@ -10469,5 +10718,207 @@ mod tests {
             control.set_bus_paused(world, n % 2 == 0);
         }
         assert_eq!(control.pending_command_count(), before + 1);
+    }
+
+    #[test]
+    fn a_lap_reads_past_its_ends_as_it_is_heard() {
+        let mut lap = Lap {
+            start: 10,
+            end: 14,
+            repeated: false,
+        };
+        let around = |lap: &Lap, from: isize| -> Vec<Option<usize>> {
+            (from..from + 4).map(|index| lap.frame(index)).collect()
+        };
+        // The first time, the introduction comes before the lap, and nothing comes before the introduction.
+        assert_eq!(around(&lap, 8), [8, 9, 10, 11].map(Some));
+        assert_eq!(around(&lap, 12), [12, 13, 10, 11].map(Some));
+        assert_eq!(around(&lap, -2), [None, None, Some(0), Some(1)]);
+        assert_eq!(lap.frame(14 + 4 * 5 + 1), Some(11));
+        // Later, the end of the lap comes before its start.
+        assert_eq!(lap.wrap(14.25), 10.25);
+        assert_eq!(lap.wrap(14.25 + 12.0), 10.25);
+        assert_eq!(around(&lap, 8), [12, 13, 10, 11].map(Some));
+        // A loop of the whole clip has no introduction, so its end comes before its start from the first lap.
+        let whole = Lap {
+            start: 0,
+            end: 4,
+            repeated: false,
+        };
+        assert_eq!(around(&whole, -2), [2, 3, 0, 1].map(Some));
+    }
+
+    /// Frames that all have the same level, from a source that gives them slowly and that can only go to a place by decoding all that is before it.
+    struct SlowLevel {
+        left: usize,
+    }
+
+    impl crate::FrameSource for SlowLevel {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+        fn channels(&self) -> u16 {
+            1
+        }
+        fn next_frames(&mut self) -> Result<Option<Vec<f32>>, crate::AudioError> {
+            std::thread::sleep(std::time::Duration::from_micros(300));
+            let count = self.left.min(1000);
+            self.left -= count;
+            Ok((count > 0).then(|| vec![0.8; count]))
+        }
+        fn rewind(&mut self) {
+            self.left = 200_000;
+        }
+    }
+
+    /// Mixes buffers of 480 frames until the last one plays at the full level, and returns the largest step between two frames.
+    fn steps_until_full(engine: &crate::AudioEngine, mut before: f32) -> f32 {
+        let mut largest = 0.0f32;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let mut out = [0.0; 960];
+            engine.render(&mut out);
+            for frame in out.chunks_exact(2) {
+                largest = largest.max((frame[0] - before).abs());
+                before = frame[0];
+            }
+            // The first buffers after a request still play the old place.
+            if before > 0.79 && largest > 0.0 {
+                return largest;
+            }
+            assert!(std::time::Instant::now() < deadline, "never heard");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_stream_comes_up_from_silence_when_its_frames_are_there_and_not_before() {
+        // The gain moves by the full level in 240 frames, or more slowly.
+        let smooth = 0.8 / 240.0 * 1.7;
+        for (start, fade_in) in [(0.0, 0.005), (3.0, 0.005), (3.0, 0.02)] {
+            let engine = crate::AudioEngine::offline(48_000);
+            let playback = Playback {
+                start,
+                fade_in,
+                ..Playback::default()
+            };
+            engine.play_stream_with(SlowLevel { left: 200_000 }, playback);
+            let step = steps_until_full(&engine, 0.0);
+            assert!(step < smooth, "{start}, {fade_in}: {step}");
+        }
+        for place in [3.0, 0.0] {
+            let engine = crate::AudioEngine::offline(48_000);
+            let voice = engine.play_stream_with(SlowLevel { left: 200_000 }, Playback::default());
+            steps_until_full(&engine, 0.0);
+            engine.seek(voice, place);
+            let step = steps_until_full(&engine, 0.8);
+            assert!(step < smooth, "{place}: {step}");
+        }
+    }
+
+    #[test]
+    fn a_voice_that_waits_for_its_frames_can_still_be_moved_and_stopped() {
+        let engine = crate::AudioEngine::offline(48_000);
+        let start = || {
+            engine.play_stream_with(
+                SlowLevel { left: 200_000 },
+                Playback {
+                    start: 4.0,
+                    fade_in: 0.01,
+                    ..Playback::default()
+                },
+            )
+        };
+        let moved = start();
+        engine.render(&mut [0.0; 960]);
+        engine.seek(moved, 1.0);
+        assert!(steps_until_full(&engine, 0.0) < 0.8 / 240.0 * 1.7);
+        engine.stop(moved);
+        engine.render(&mut [0.0; 960]);
+        for seconds in [None, Some(0.01)] {
+            let voice = start();
+            engine.render(&mut [0.0; 960]);
+            match seconds {
+                Some(seconds) => engine.fade_out(voice, seconds),
+                None => engine.stop(voice),
+            }
+            for _ in 0..3 {
+                engine.render(&mut [0.0; 960]);
+            }
+            assert_eq!(engine.voice_progress(voice), None, "{seconds:?}");
+        }
+    }
+
+    #[test]
+    fn a_voice_goes_to_another_place_with_no_click_as_its_bus_is_put_on_pause() {
+        let engine = crate::AudioEngine::offline(48_000);
+        let bus = engine.create_bus(BusId::MASTER).unwrap();
+        let clip = Arc::new(Clip {
+            samples: vec![0.8; 480_000],
+            sample_rate: 48_000,
+            channels: 1,
+        });
+        let playback = Playback {
+            bus,
+            ..Playback::default()
+        };
+        let voice = engine.play_clip_with(clip, playback);
+        engine.render(&mut [0.0; 960]);
+        engine.set_bus_paused(bus, true);
+        engine.seek(voice, 5.0);
+        let mut heard = vec![0.8];
+        for block in 0..6 {
+            if block == 3 {
+                // The voice is at its new place, and it waits there.
+                assert_eq!(engine.voice_progress(voice).unwrap().position, 5.0);
+                engine.set_bus_paused(bus, false);
+            }
+            let mut out = [0.0; 960];
+            engine.render(&mut out);
+            heard.extend(out.chunks_exact(2).map(|frame| frame[0]));
+        }
+        let largest = heard
+            .windows(2)
+            .fold(0.0f32, |most, pair| most.max((pair[1] - pair[0]).abs()));
+        // Two glides can be on the way at the same time: the glide of the bus and the glide of the voice.
+        assert!(largest < 2.1 * 0.8 / 240.0, "{largest}");
+        assert_eq!(heard[960], 0.0);
+        assert!((heard[heard.len() - 1] - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_voice_that_goes_to_another_place_keeps_its_place_among_the_heard() {
+        let engine = crate::AudioEngine::offline(48_000);
+        let bus = engine.create_bus(BusId::MASTER).unwrap();
+        engine.set_bus_voice_limit(bus, Some(1));
+        let play = |level: f32| {
+            let clip = Arc::new(Clip {
+                samples: vec![level; 48_000],
+                sample_rate: 48_000,
+                channels: 1,
+            });
+            let playback = Playback {
+                bus,
+                looping: true,
+                ..Playback::default()
+            };
+            engine.play_clip_with(clip, playback)
+        };
+        let other = play(0.225);
+        let music = play(0.25);
+        engine.render(&mut [0.0; 960]);
+        // The other voice is now a little louder, but not enough to take the place of a voice that is heard.
+        engine.set_voice_gain(other, 1.3);
+        let last = || {
+            let mut out = [0.0; 960];
+            engine.render(&mut out);
+            out[958]
+        };
+        let level = last();
+        assert!((level - 0.25).abs() < 1e-6, "{level}");
+        engine.seek(music, 0.5);
+        let heard: Vec<f32> = (0..6).map(|_| last()).collect();
+        assert!(heard.iter().all(|&level| level < 0.251), "{heard:?}");
+        assert!((heard[5] - 0.25).abs() < 1e-6, "{heard:?}");
     }
 }

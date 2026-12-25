@@ -3,6 +3,12 @@
 
 use crate::error::AudioError;
 
+/// The lowest sample rate that a sound file can say, in hertz.
+/// No recording is made at a lower rate.
+/// The engine converts a sound to the rate of the device, and the result is larger than the file by the ratio of the two rates.
+/// So a small file that says a rate of 1 Hz would ask for gigabytes.
+pub const LOWEST_FILE_SAMPLE_RATE: u32 = 1000;
+
 /// A cursor over a byte slice, with little-endian reads (WAV and OGG are both little-endian).
 /// The bounds checks return a proper [`AudioError`] and do not panic.
 /// Audio files are untrusted input, and this crate must never crash on them.
@@ -25,7 +31,8 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], AudioError> {
-        if self.pos + n > self.data.len() {
+        // (The position can be past the end, and on a 32-bit machine a sum of two sizes of a file can be too large for a `usize`.)
+        if n > self.data.len().saturating_sub(self.pos) {
             return Err(AudioError::UnexpectedEof {
                 at: self.pos,
                 needed: n,
@@ -119,5 +126,16 @@ mod tests {
             }
         );
         assert_eq!(r.position(), 1);
+    }
+
+    #[test]
+    fn a_position_and_a_size_that_are_too_large_together_are_an_error() {
+        let mut r = Reader::new(&[1, 2, 3]);
+        r.seek(usize::MAX);
+        assert!(r.bytes(1).is_err());
+        assert!(r.bytes(usize::MAX).is_err());
+        r.seek(1);
+        assert!(r.bytes(usize::MAX).is_err());
+        assert_eq!(r.bytes(2).unwrap(), [2, 3]);
     }
 }

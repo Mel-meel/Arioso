@@ -19,7 +19,7 @@
 
 use crate::clip::Clip;
 use crate::error::AudioError;
-use crate::reader::Reader;
+use crate::reader::{LOWEST_FILE_SAMPLE_RATE, Reader};
 
 const RIFF_TAG: &[u8; 4] = b"RIFF";
 const WAVE_TAG: &[u8; 4] = b"WAVE";
@@ -189,17 +189,17 @@ pub fn parse(data: &[u8]) -> Result<Clip, AudioError> {
             });
             // The `fmt ` chunk can carry more bytes after the bytes that were read above.
             // So skip to the declared end of the chunk, and do not assume a size.
-            r.seek(chunk_start + size);
+            r.seek(chunk_start.saturating_add(size));
         } else if tag == DATA_TAG {
             pcm_bytes = Some(r.bytes(size)?);
         } else {
-            r.seek(r.position() + size);
+            r.seek(r.position().saturating_add(size));
         }
 
         // Chunks are padded to an even length.
         // Skip the pad byte if the data of this chunk had an odd number of bytes.
         if size % 2 == 1 {
-            r.seek(r.position() + 1);
+            r.seek(r.position().saturating_add(1));
         }
     }
 
@@ -218,9 +218,10 @@ pub fn parse(data: &[u8]) -> Result<Clip, AudioError> {
 
     // The sample rate of a clip sets the step of its playback.
     // At 0 Hz, the playback would stay on the first frame for ever.
-    if fmt.sample_rate == 0 {
+    // At a few hertz, a small file would become gigabytes at the rate of the device.
+    if fmt.sample_rate < LOWEST_FILE_SAMPLE_RATE {
         return Err(AudioError::MalformedWav(
-            "fmt chunk declares a sample rate of 0",
+            "fmt chunk declares a sample rate that is too low for a recording",
         ));
     }
 
@@ -477,16 +478,6 @@ mod tests {
                 bits_per_sample: 16,
                 channels: 1
             }
-        );
-    }
-
-    #[test]
-    fn rejects_a_sample_rate_of_zero() {
-        let file = build_wav(1, 0, &[100, 200]);
-        let err = parse(&file).unwrap_err();
-        assert_eq!(
-            err,
-            AudioError::MalformedWav("fmt chunk declares a sample rate of 0")
         );
     }
 
@@ -803,6 +794,16 @@ mod tests {
             for length in 0..file.len() {
                 let _ = parse(&file[..length]);
             }
+        }
+    }
+
+    #[test]
+    fn a_rate_that_no_recording_has_is_an_error() {
+        // The rate is at byte 24 of the file.
+        let mut file = build_raw(WAVE_FORMAT_PCM, 16, 1, &[7; 24]);
+        for (rate, accepted) in [(0u32, false), (1, false), (999, false), (1000, true)] {
+            file[24..28].copy_from_slice(&rate.to_le_bytes());
+            assert_eq!(parse(&file).is_ok(), accepted, "{rate} Hz");
         }
     }
 }

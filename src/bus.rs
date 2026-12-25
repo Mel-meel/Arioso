@@ -329,7 +329,7 @@ impl Flow {
     }
 
     /// Whether the bus is held in this block.
-    fn held(self) -> bool {
+    pub fn held(self) -> bool {
         matches!(self, Flow::Stopping | Flow::Frozen)
     }
 

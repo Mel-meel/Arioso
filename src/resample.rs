@@ -295,6 +295,64 @@ pub fn resample_clip(clip: &Clip, sample_rate: u32, looping: bool) -> Clip {
     }
 }
 
+/// Converts a clip that is played as an introduction and then a loop: from its start to frame `end`, and then again and again from frame `start` to frame `end`.
+/// Returns the converted clip, which stops at the end of the loop, and the place of the loop in it.
+///
+/// The introduction and the loop each come out with a whole number of frames, for the reason that [`resample_clip`] gives for a loop.
+/// The frames before the end of the loop are interpolated with the start of the loop, which follows them.
+/// The frames after the start of the loop are interpolated with the end of the introduction, as they are heard the first time.
+pub fn resample_region(
+    clip: &Clip,
+    sample_rate: u32,
+    start: usize,
+    end: usize,
+) -> (Clip, (usize, usize)) {
+    let channels = clip.channels as usize;
+    let (from, to) = (clip.sample_rate as u128, sample_rate as u128);
+    let converted = |frames: usize| ((frames as u128 * to + from / 2) / from).max(1) as usize;
+    let lap = end - start;
+    let (intro_out, lap_out) = (
+        if start == 0 { 0 } else { converted(start) },
+        converted(lap),
+    );
+
+    let kernel = Kernel::shared();
+    let mut samples = Vec::with_capacity((intro_out + lap_out) * channels);
+    // The two parts: where the part starts in the clip, its length, and its length in the result.
+    for (offset, frames, out_frames) in [(0, start, intro_out), (start, lap, lap_out)] {
+        if out_frames == 0 {
+            continue;
+        }
+        let mut playhead = Playhead::new(frames as u64, out_frames as u64);
+        let step = playhead.step();
+        for _ in 0..out_frames {
+            let at = samples.len();
+            samples.resize(at + channels, 0.0);
+            let base = (offset as u64 + playhead.whole) as isize;
+            kernel.interpolate_into(playhead.fraction(), step, &mut samples[at..], |k| {
+                let index = base + k;
+                let index = if index >= end as isize {
+                    start + (index as usize - end) % lap
+                } else if index >= 0 {
+                    index as usize
+                } else if start == 0 {
+                    index.rem_euclid(end as isize) as usize
+                } else {
+                    return &[];
+                };
+                &clip.samples[index * channels..(index + 1) * channels]
+            });
+            playhead.advance();
+        }
+    }
+    let clip = Clip {
+        samples,
+        sample_rate,
+        channels: clip.channels,
+    };
+    (clip, (intro_out, intro_out + lap_out))
+}
+
 /// Converts a stream from one sample rate to another while the stream arrives, one run of frames at a time.
 /// This is for the feeder thread of a stream (see `crate::stream`).
 /// The feeder thread gives the mixer audio that is already at the rate of the device.
@@ -728,5 +786,39 @@ mod tests {
             .map(|&(_, value)| value.abs())
             .fold(0.0f32, f32::max);
         assert!(peak < 1e-3, "aliased peak {peak}");
+    }
+
+    #[test]
+    fn a_loop_with_an_introduction_is_converted_as_it_is_played() {
+        // Samples with no order at all, so that every neighbour counts.
+        let samples: Vec<f32> = (0..500u32)
+            .map(|n| (n.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5)
+            .collect();
+        let clip = |samples: Vec<f32>| Clip {
+            samples,
+            sample_rate: 24_000,
+            channels: 1,
+        };
+        for (start, end) in [(100, 400), (1, 500), (490, 497)] {
+            // The sound as it is played, written out over many laps.
+            let laps = samples[start..end].iter().cycle().take(20 * (end - start));
+            let played: Vec<f32> = samples[..start].iter().chain(laps).copied().collect();
+            let expected = resample_clip(&clip(played), 48_000, false);
+            let (converted, region) = resample_region(&clip(samples.clone()), 48_000, start, end);
+            assert_eq!(region, (2 * start, 2 * end));
+            assert_eq!(converted.frame_count(), 2 * end);
+            for (n, (sample, expected)) in
+                converted.samples.iter().zip(&expected.samples).enumerate()
+            {
+                assert!(
+                    (sample - expected).abs() < 1e-6,
+                    "{start}..{end}, frame {n}"
+                );
+            }
+        }
+        // A rate that does not divide well still gives whole numbers of frames.
+        let (converted, region) = resample_region(&clip(samples), 44_100, 100, 400);
+        assert_eq!(region, (184, 184 + 551));
+        assert_eq!(converted.frame_count(), region.1);
     }
 }

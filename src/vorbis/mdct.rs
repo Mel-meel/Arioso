@@ -14,7 +14,7 @@
 //! This choice stopped being acceptable when the decoder became correct enough to use.
 //! At 44.1 kHz the decoder ran at less than half of real time, so one music track took minutes to load.
 //! [`InverseMdct`] computes the same numbers in `O(N log N)` with a complex FFT of `N/4` points.
-//! The sum that defines the transform still exists as [`inverse_mdct_direct`], which is used only in tests.
+//! The sum that defines the transform still exists as `inverse_mdct_direct`, which is used only in tests.
 //! The tests check the fast path against this reference at every block size that Vorbis allows.
 
 use std::f64::consts::PI;

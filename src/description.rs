@@ -59,6 +59,8 @@
 //! The rolloff is `Linear`, `Squared` or `Inverse`.
 //! The far cutoff is what the distance leaves of the high frequencies of the sound.
 //! The size is how large the thing that makes the sound is, if this thing is not as large as its minimum distance (see [`crate::Attenuation`]).
+//! An event that loops and has an introduction says which part repeats with `loop_start: 12.5` and `loop_end: 60.0`, in seconds (see [`crate::LoopRegion`]).
+//! Without `loop_start`, the part starts at the start of the sound, and without `loop_end`, it ends at the end of the sound.
 //! An event whose instances send to a bus in addition to their own bus says so with `send: Send(to: "room", gain: 0.3)`, in the same way as a bus says where it sends (see [`crate::VoiceSend`]).
 //!
 //! A mistake in a description is reported with its line and its column (see [`DescriptionError`]).
@@ -72,6 +74,7 @@ use crate::bank::{
     Bank, BankBinding, BankBus, BankEvent, BankParameter, BankSound, BankTarget, FILTER_KINDS,
     SETTINGS,
 };
+use crate::cue::LoopRegion;
 use crate::effect::{Compressor, Delay, Effect, Filter, FilterKind, Limiter, Reverb};
 use crate::parameter::Curve;
 use crate::ron::{self, Kind, Mistake, Position, Value};
@@ -136,6 +139,15 @@ fn number(value: &Value) -> Read<f32> {
     match value.kind {
         Kind::Number(number) => Ok(number as f32),
         _ => not(value, "a number"),
+    }
+}
+
+/// Reads a time in seconds, with all the precision that the text has.
+/// A loop point is a place in a recording, and an `f32` cannot name each frame of a long recording.
+fn time(value: &Value) -> Read<f64> {
+    match value.kind {
+        Kind::Number(number) if number >= 0.0 => Ok(number),
+        _ => not(value, "a time in seconds"),
     }
 }
 
@@ -425,6 +437,25 @@ fn attenuation(value: &Value) -> Read<Attenuation> {
     Ok(attenuation)
 }
 
+/// Reads `loop_start` and `loop_end`, which are fields of the event itself.
+/// Without either of them, the event has no loop region.
+fn loop_region(fields: &mut Fields) -> Read<Option<LoopRegion>> {
+    let (start, end) = (fields.get("loop_start"), fields.get("loop_end"));
+    if start.is_none() && end.is_none() {
+        return Ok(None);
+    }
+    let region = LoopRegion {
+        start: start.map_or(Ok(0.0), time)?,
+        end: end.map(time).transpose()?,
+    };
+    match end {
+        Some(value) if region.end.is_some_and(|end| end <= region.start) => {
+            not(value, "a time after `loop_start`")
+        }
+        _ => Ok(Some(region)),
+    }
+}
+
 fn event(value: &Value) -> Read<BankEvent> {
     let mut fields = Fields::of(value, "Event")?;
     let name = text(fields.need("name")?)?;
@@ -440,6 +471,7 @@ fn event(value: &Value) -> Read<BankEvent> {
         pitch: fields.or("pitch", number, defaults.pitch)?,
         pitch_variation: fields.or("pitch_variation", number, defaults.pitch_variation)?,
         looping: fields.or("looping", boolean, defaults.looping)?,
+        loop_region: loop_region(&mut fields)?,
         priority: fields.or("priority", priority, defaults.priority)?,
         limit: fields.or("limit", limit, None)?,
         fade_in: fields.or("fade_in", number, defaults.fade_in)?,
@@ -877,8 +909,8 @@ Bank(
         assert_eq!(
             message,
             "`gian` is not a field of `Event`, which has `name`, `sounds`, `bus`, `gain`, \
-             `gain_variation`, `pitch`, `pitch_variation`, `looping`, `priority`, `limit`, \
-             `fade_in`, `fade_out`, `attenuation`, `send`"
+             `gain_variation`, `pitch`, `pitch_variation`, `looping`, `loop_start`, \
+             `loop_end`, `priority`, `limit`, `fade_in`, `fade_out`, `attenuation`, `send`"
         );
 
         let mut wrong = Vec::new();
@@ -1148,6 +1180,31 @@ Bank(
         );
         // The send sends all of the signal, unless the send says how much.
         assert_eq!(of(", send: (to: \"hall\")"), Some(("hall".into(), 1.0)));
+    }
+
+    #[test]
+    fn an_event_says_which_part_of_its_sounds_repeats() {
+        let region = |fields: &str| {
+            let text = format!(r#"Bank(events: [Event(name: "m", sounds: []{fields})])"#);
+            Bank::from_description(&text, |_| Ok(Vec::new())).map(|bank| bank.events[0].loop_region)
+        };
+        let from = |start, end| Ok(Some(LoopRegion { start, end }));
+        assert_eq!(region(""), Ok(None));
+        assert_eq!(region(", looping: true"), Ok(None));
+        assert_eq!(region(", loop_start: 12.5"), from(12.5, None));
+        assert_eq!(region(", loop_end: 60"), from(0.0, Some(60.0)));
+        // With more digits than an `f32` keeps.
+        let exact = region(", loop_start: 123.456789012, loop_end: 234.567890123");
+        assert_eq!(exact, from(123.456_789_012, Some(234.567_890_123)));
+        for (wrong, message) in [
+            (", loop_start: -1", "a time in seconds"),
+            (", loop_start: true", "a time in seconds"),
+            (", loop_start: 2, loop_end: 2", "a time after `loop_start`"),
+            (", loop_end: 0", "a time after `loop_start`"),
+        ] {
+            let error = region(wrong).unwrap_err().to_string();
+            assert!(error.contains(message), "{wrong}: {error}");
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@
 //! "ARIOBANK"          8 bytes
 //! version             u16
 //! then sections, each:
-//!   tag               4 bytes   "SNDS" "BUSS" "PARM" "EVNT" "FADE" "ATTN" "SIZE" "SEND" "BIND"
+//!   tag               4 bytes   "SNDS" "BUSS" "PARM" "EVNT" "FADE" "ATTN" "SIZE" "SEND" "LOOP" "BIND"
 //!   length            u64       of what follows, in bytes
 //!   count             u32       of entries, then the entries
 //! ```
@@ -39,6 +39,7 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 
 use crate::AudioEngine;
 use crate::bus::{BusError, BusId};
+use crate::cue::LoopRegion;
 use crate::effect::{
     Compressor, Delay, Effect, EffectError, EffectId, Filter, FilterKind, Limiter, Reverb,
 };
@@ -177,6 +178,8 @@ pub struct BankEvent {
     pub pitch: f32,
     pub pitch_variation: f32,
     pub looping: bool,
+    /// The same as [`Event::loop_region`].
+    pub loop_region: Option<LoopRegion>,
     pub priority: Priority,
     pub limit: Option<u32>,
     /// In seconds, the same as [`Event::fade_in`] and [`Event::fade_out`].
@@ -205,6 +208,7 @@ impl BankEvent {
             pitch: 1.0,
             pitch_variation: 0.0,
             looping: false,
+            loop_region: None,
             priority: Priority::NORMAL,
             limit: None,
             fade_in: 0.0,
@@ -384,6 +388,10 @@ impl Writer {
         self.0.extend_from_slice(&value.to_le_bytes());
     }
 
+    fn f64(&mut self, value: f64) {
+        self.0.extend_from_slice(&value.to_le_bytes());
+    }
+
     /// Writes a string.
     /// If needed, the writer cuts the string at the last complete character that fits in the length that a file can give.
     fn string(&mut self, value: &str) {
@@ -496,6 +504,10 @@ impl<'a> Reader<'a> {
 
     fn f32(&mut self) -> Result<f32, BankError> {
         Ok(f32::from_le_bytes(self.array()?))
+    }
+
+    fn f64(&mut self) -> Result<f64, BankError> {
+        Ok(f64::from_le_bytes(self.array()?))
     }
 
     fn string(&mut self) -> Result<String, BankError> {
@@ -622,6 +634,7 @@ impl<'a> Reader<'a> {
             pitch,
             pitch_variation,
             looping,
+            loop_region: None,
             priority,
             limit,
             fade_in: 0.0,
@@ -666,6 +679,14 @@ impl<'a> Reader<'a> {
     /// First comes the event, given by its place among the events of the file, then the fade in, then the fade out.
     fn fade(&mut self) -> Result<(u32, f32, f32), BankError> {
         Ok((self.u32()?, self.f32()?, self.f32()?))
+    }
+
+    /// The index of an event, and the part of its sounds that repeats.
+    fn loop_region(&mut self) -> Result<(u32, LoopRegion), BankError> {
+        let (event, start) = (self.u32()?, self.f64()?);
+        let (has_end, end) = (self.u8()? != 0, self.f64()?);
+        let end = has_end.then_some(end);
+        Ok((event, LoopRegion { start, end }))
     }
 
     fn binding(&mut self) -> Result<BankBinding, BankError> {
@@ -822,6 +843,20 @@ impl Bank {
                 }
             });
         }
+        // The same is done for the events that repeat only a part of their sounds.
+        let regions = self.events.iter().filter_map(|event| event.loop_region);
+        if regions.clone().count() > 0 {
+            file.section(b"LOOP", regions.count(), |file| {
+                for (index, event) in self.events.iter().enumerate() {
+                    if let Some(region) = &event.loop_region {
+                        file.u32(index as u32);
+                        file.f64(region.start);
+                        file.u8(region.end.is_some() as u8);
+                        file.f64(region.end.unwrap_or(0.0));
+                    }
+                }
+            });
+        }
         file.section(b"BIND", self.bindings.len(), |file| {
             for binding in &self.bindings {
                 file.string(&binding.parameter);
@@ -879,6 +914,7 @@ impl Bank {
         let mut attenuations = Vec::new();
         let mut sizes = Vec::new();
         let mut sends = Vec::new();
+        let mut regions = Vec::new();
         while !file.data.is_empty() {
             let tag: [u8; 4] = file.array()?;
             let length = usize::try_from(file.u64()?).map_err(|_| BankError::Truncated)?;
@@ -931,6 +967,10 @@ impl Bank {
                     let count = section.u32()? as usize;
                     sends.extend(section.entries(count, Reader::send)?);
                 }
+                b"LOOP" => {
+                    let count = section.u32()? as usize;
+                    regions.extend(section.entries(count, Reader::loop_region)?);
+                }
                 _ => {}
             }
         }
@@ -972,6 +1012,14 @@ impl Bank {
                 ));
             };
             event.send = Some((bus, gain));
+        }
+        for (event, region) in regions {
+            let Some(event) = bank.events.get_mut(event as usize) else {
+                return Err(BankError::Malformed(
+                    "a loop region for an event that is not there",
+                ));
+            };
+            event.loop_region = Some(region);
         }
         Ok(bank)
     }
@@ -1294,6 +1342,7 @@ impl AudioEngine {
                 pitch: event.pitch,
                 pitch_variation: event.pitch_variation,
                 looping: event.looping,
+                loop_region: event.loop_region,
                 priority: event.priority,
                 limit: event.limit.map(|limit| limit as usize),
                 fade_in: event.fade_in,
@@ -3004,5 +3053,43 @@ mod tests {
             .unwrap();
         engine.unload_bank(id);
         assert!(nothing_left(&engine));
+    }
+
+    #[test]
+    fn the_part_that_an_event_repeats_is_in_the_file_only_if_an_event_says_one() {
+        let mut bank = Bank {
+            events: ["a", "b", "c"]
+                .map(|name| BankEvent::new(name, ["s"]))
+                .into(),
+            ..Bank::default()
+        };
+        let plain = bank.to_bytes();
+        assert!(!plain.windows(4).any(|tag| tag == b"LOOP"));
+        let exact = 123.456_789_012_345;
+        bank.events[0].loop_region = Some(LoopRegion {
+            start: exact,
+            end: None,
+        });
+        bank.events[2].loop_region = Some(LoopRegion {
+            start: 0.0,
+            end: Some(2.0 * exact),
+        });
+        let file = bank.to_bytes();
+        assert_eq!(Bank::from_bytes(&file), Ok(bank));
+        // A region for an event that is not in the file.
+        let tag = file.windows(4).position(|tag| tag == b"LOOP").unwrap();
+        let mut forged = file.clone();
+        forged[tag + 4 + 8 + 4] = 3;
+        assert_eq!(
+            Bank::from_bytes(&forged),
+            Err(BankError::Malformed(
+                "a loop region for an event that is not there"
+            ))
+        );
+        // A program that does not know this section skips it, and the events play whole.
+        let mut unknown = file;
+        unknown[tag..tag + 4].copy_from_slice(b"XXXX");
+        let read = Bank::from_bytes(&unknown).unwrap();
+        assert!(read.events.iter().all(|event| event.loop_region.is_none()));
     }
 }
