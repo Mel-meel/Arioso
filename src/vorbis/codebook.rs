@@ -9,7 +9,8 @@
 //! With this table, one Huffman-decoded symbol can stand for a whole vector and not only for a scalar.
 //! Floor curves, residue partitions, and the VQ tables of this file all read through the same [`Codebook::decode_scalar`]/[`Codebook::decode_vector`].
 //!
-//! The decoder reads the bits of a codeword one at a time and collects them **most-significant-bit first** (`code = (code << 1) | bit`).
+//! The bits of a codeword make a number **most-significant-bit first**: each bit that comes from the stream goes below the bits before it (`code = (code << 1) | bit`).
+//! The decoder does not collect them one at a time: it looks at the next bits of the stream together, and a table says which codeword they start with (see `Huffman`).
 //! This is *not* the same convention that `BitReader::read` uses for ordinary fields of several bits (least-significant-bit first).
 //! Both conventions are correct, for different reasons.
 //! The bits of a plain field were written in a fixed, known order, and the decoder only needs to put them together again.
@@ -17,8 +18,6 @@
 //! This is only true when a canonical code is collected MSB-first.
 //! If the order is reversed, the decoder still "runs", because every codeword length still exists somewhere in the lookup.
 //! But the decoder then decodes every symbol wrong, without any error.
-
-use std::collections::HashMap;
 
 use super::bitreader::{BitReader, ilog};
 use crate::error::AudioError;
@@ -28,15 +27,11 @@ const SYNC_PATTERN: u32 = 0x0056_4342;
 #[derive(Debug)]
 pub struct Codebook {
     pub dimensions: usize,
-    /// Maps `(codeword length, codeword value)` to the index of the entry that it decodes to.
-    /// The value is collected MSB-first (see the module documentation).
-    /// This is a `HashMap` and not a lookup table built for speed.
-    /// A `HashMap` is simple and correct, and this code only runs once per clip at load time, never once per audio callback.
-    huffman: HashMap<(u8, u32), usize>,
-    /// The VQ lookup table, with one real-valued vector per entry, if this codebook has one (`lookup_type` 1 or 2 in the bitstream).
+    huffman: Huffman,
+    /// The VQ lookup table, with one real-valued vector of `dimensions` values per entry, one after another, if this codebook has one (`lookup_type` 1 or 2 in the bitstream).
     /// The value is `None` for a codebook that is used only for entropy coding (residue partition classification, floor class assignment).
     /// Such a codebook never has a VQ lookup table.
-    vq_lookup: Option<Vec<Vec<f32>>>,
+    vq_lookup: Option<Vec<f32>>,
 }
 
 impl Codebook {
@@ -81,7 +76,7 @@ impl Codebook {
             while current_entry < entries {
                 // Each run is one bit longer than the run before.
                 // Nothing in the syntax of the list stops the length at 32.
-                // 32 bits is the longest codeword that exists, and it is also as far as the per-length markers of `build_huffman` go.
+                // 32 bits is the longest codeword that exists, and it is also as far as the per-length markers of `assign_codewords` go.
                 // libvorbis rejects the same thing (`vorbis_staticbook_unpack`).
                 if current_length > 32 {
                     return Err(AudioError::MalformedVorbisHeader(
@@ -103,7 +98,7 @@ impl Codebook {
             }
         }
 
-        let huffman = build_huffman(&lengths)?;
+        let huffman = Huffman::new(&lengths)?;
 
         let lookup_type = r.read(4)?;
         let vq_lookup = match lookup_type {
@@ -126,16 +121,7 @@ impl Codebook {
 
     /// Reads one Huffman-coded value (an entry index) from `r`.
     pub fn decode_scalar(&self, r: &mut BitReader) -> Result<usize, AudioError> {
-        let mut code: u32 = 0;
-        for length in 1u8..=32 {
-            code = (code << 1) | u32::from(r.read_bit()?);
-            if let Some(&entry) = self.huffman.get(&(length, code)) {
-                return Ok(entry);
-            }
-        }
-        Err(AudioError::MalformedVorbisHeader(
-            "no Huffman codeword matched (corrupt stream or codebook)",
-        ))
+        self.huffman.decode(r)
     }
 
     /// Reads one Huffman-coded value and returns its VQ lookup vector (`dimensions` values).
@@ -143,14 +129,106 @@ impl Codebook {
         let entry = self.decode_scalar(r)?;
         self.vq_lookup
             .as_ref()
-            .map(|table| table[entry].as_slice())
+            .map(|table| &table[entry * self.dimensions..][..self.dimensions])
             .ok_or(AudioError::MalformedVorbisHeader(
                 "codebook has no VQ lookup table",
             ))
     }
 }
 
-/// Builds a canonical Huffman code from a list of codeword lengths (one per entry, `None` for an unused entry).
+/// The most bits that the table of [`Huffman`] looks at in one step.
+/// A real codebook has few codewords that are longer than this, and these codewords are the rare ones.
+/// A larger table would hold more codewords, but it would no longer fit in the fastest memory of the processor.
+const TABLE_BITS: u32 = 10;
+
+/// The number of low bits that hold the length of the codeword in a slot of the table of [`Huffman`].
+/// A length is at most 32, and the index of an entry is below 2^24, so the two fit in 32 bits.
+const LENGTH_BITS: u32 = 6;
+
+/// A Huffman code, in a form that decodes a codeword without reading its bits one at a time.
+#[derive(Debug)]
+struct Huffman {
+    /// For each value of the next bits of the stream, the codeword that these bits start with.
+    /// The first bit in reading order is bit 0 of the index, as [`BitReader::peek`] gives it.
+    /// A slot holds `entry << LENGTH_BITS | length`.
+    /// A slot is zero when no codeword is short enough to be known from these bits alone.
+    table: Vec<u32>,
+    /// The codewords that are longer than the table can hold: the codeword, its length and its entry.
+    /// The first bit of the codeword is the highest bit of the number, whatever the length is.
+    /// The list is in the order of these numbers.
+    /// No codeword is the start of another one, so only the last codeword that is not above the bits of the stream can match them.
+    long: Vec<(u32, u32, u32)>,
+}
+
+impl Huffman {
+    /// Builds the code from the length of the codeword of each entry (see [`assign_codewords`]).
+    fn new(lengths: &[Option<u8>]) -> Result<Self, AudioError> {
+        let codewords = assign_codewords(lengths)?;
+        let longest = lengths.iter().flatten().copied().max().unwrap_or(0);
+        let bits = u32::from(longest).min(TABLE_BITS);
+        let mut table = vec![0; 1 << bits];
+        let mut long = Vec::new();
+        for (entry, (length, codeword)) in lengths.iter().zip(codewords).enumerate() {
+            let Some(length) = length.map(u32::from) else {
+                continue;
+            };
+            let entry = entry as u32;
+            // Move the first bit of the codeword to the highest bit.
+            let codeword = codeword << (32 - length);
+            if length > bits {
+                long.push((codeword, length, entry));
+                continue;
+            }
+            // Every index that starts with the codeword, whatever the bits after it are.
+            let first = codeword.reverse_bits() as usize;
+            for slot in table.iter_mut().skip(first).step_by(1 << length) {
+                *slot = entry << LENGTH_BITS | length;
+            }
+        }
+        long.sort_unstable();
+        Ok(Self { table, long })
+    }
+
+    /// Reads one codeword from `r`, and returns its entry.
+    fn decode(&self, r: &mut BitReader) -> Result<usize, AudioError> {
+        let bits = r.peek();
+        // The number of slots is a power of two.
+        let slot = self.table[bits as usize & (self.table.len() - 1)];
+        if slot == 0 {
+            return self.decode_long(r, bits);
+        }
+        // The bits after the end of the packet look like zeros, so a codeword can seem to be there when it is not whole.
+        // Then `skip` says that the packet is at its end.
+        r.skip(slot & ((1 << LENGTH_BITS) - 1))?;
+        Ok((slot >> LENGTH_BITS) as usize)
+    }
+
+    /// Reads a codeword that the table does not hold.
+    /// `bits` holds the next bits of `r`.
+    #[cold]
+    fn decode_long(&self, r: &mut BitReader, bits: u32) -> Result<usize, AudioError> {
+        let bits = bits.reverse_bits();
+        let after = self
+            .long
+            .partition_point(|&(codeword, ..)| codeword <= bits);
+        if let Some(&(codeword, length, entry)) = self.long[..after].last() {
+            if (codeword ^ bits) >> (32 - length) == 0 {
+                r.skip(length)?;
+                return Ok(entry as usize);
+            }
+        }
+        // No codeword starts with these bits.
+        // If the packet ends before the longest codeword that can exist, the end of the packet is the reason.
+        r.skip(32)?;
+        Err(AudioError::MalformedVorbisHeader(
+            "no Huffman codeword matched (corrupt stream or codebook)",
+        ))
+    }
+}
+
+/// Gives each entry its codeword in a canonical Huffman code, from a list of codeword lengths (one per entry, `None` for an unused entry).
+/// A codeword of `length` bits is in the low `length` bits of its number, and the first bit in reading order is the highest of them.
+/// The value for an unused entry means nothing.
 /// This is **not** the textbook DEFLATE/RFC-1951 construction, which assigns codes one length group after the other, shortest first.
 /// An earlier version of this function used the textbook construction.
 /// The textbook construction produces a perfectly *valid* prefix code (the equality of Kraft holds), but not the *same* code that a real Vorbis encoder assigns.
@@ -171,7 +249,7 @@ impl Codebook {
 /// There is no code to build, and each entry past the capacity of the tree would receive a "codeword" that is wider than its own length.
 /// This check is also what stops a header of a few bytes from becoming a table of millions of codewords.
 /// Such a header holds an ordered list that gives the same short length to millions of entries.
-fn build_huffman(lengths: &[Option<u8>]) -> Result<HashMap<(u8, u32), usize>, AudioError> {
+fn assign_codewords(lengths: &[Option<u8>]) -> Result<Vec<u32>, AudioError> {
     let mut marker = [0u32; 33];
     let mut codeword = vec![0u32; lengths.len()];
 
@@ -215,13 +293,7 @@ fn build_huffman(lengths: &[Option<u8>]) -> Result<HashMap<(u8, u32), usize>, Au
         }
     }
 
-    let mut huffman = HashMap::new();
-    for (entry, length) in lengths.iter().enumerate() {
-        if let Some(length) = length {
-            huffman.insert((*length, codeword[entry]), entry);
-        }
-    }
-    Ok(huffman)
+    Ok(codeword)
 }
 
 /// Decodes the packed 32-bit float format that Vorbis uses for the bounds of a VQ lookup table (`codebook_minimum_value`/`codebook_delta_value`).
@@ -272,7 +344,7 @@ fn parse_lookup_type1(
     r: &mut BitReader,
     entries: usize,
     dimensions: usize,
-) -> Result<Vec<Vec<f32>>, AudioError> {
+) -> Result<Vec<f32>, AudioError> {
     let minimum_value = float32_unpack(r.read(32)?);
     let delta_value = float32_unpack(r.read(32)?);
     let value_bits = r.read(4)? + 1;
@@ -284,11 +356,10 @@ fn parse_lookup_type1(
         raw_multiplicands.push(r.read(value_bits)?);
     }
 
-    let mut vectors = Vec::with_capacity(entries);
+    let mut vectors = Vec::with_capacity(entries * dimensions);
     for entry in 0..entries {
         let mut last = 0.0f32;
         let mut index_divisor = 1usize;
-        let mut vector = Vec::with_capacity(dimensions);
         for _ in 0..dimensions {
             let multiplicand_index = if quantvals == 0 {
                 0
@@ -301,10 +372,9 @@ fn parse_lookup_type1(
                 value += last;
                 last = value;
             }
-            vector.push(finite_lookup_value(value)?);
+            vectors.push(finite_lookup_value(value)?);
             index_divisor *= quantvals.max(1);
         }
-        vectors.push(vector);
     }
     Ok(vectors)
 }
@@ -315,7 +385,7 @@ fn parse_lookup_type2(
     r: &mut BitReader,
     entries: usize,
     dimensions: usize,
-) -> Result<Vec<Vec<f32>>, AudioError> {
+) -> Result<Vec<f32>, AudioError> {
     let minimum_value = float32_unpack(r.read(32)?);
     let delta_value = float32_unpack(r.read(32)?);
     let value_bits = r.read(4)? + 1;
@@ -329,10 +399,9 @@ fn parse_lookup_type2(
         raw_multiplicands.push(r.read(value_bits)?);
     }
 
-    let mut vectors = Vec::with_capacity(entries);
+    let mut vectors = Vec::with_capacity(entries * dimensions);
     for entry in 0..entries {
         let mut last = 0.0f32;
-        let mut vector = Vec::with_capacity(dimensions);
         for d in 0..dimensions {
             let mut value =
                 raw_multiplicands[entry * dimensions + d] as f32 * delta_value + minimum_value;
@@ -340,9 +409,8 @@ fn parse_lookup_type2(
                 value += last;
                 last = value;
             }
-            vector.push(finite_lookup_value(value)?);
+            vectors.push(finite_lookup_value(value)?);
         }
-        vectors.push(vector);
     }
     Ok(vectors)
 }
@@ -365,6 +433,7 @@ fn finite_lookup_value(value: f32) -> Result<f32, AudioError> {
 mod tests {
     use super::super::bitreader::BitWriter;
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn float32_unpack_of_zero_is_zero() {
@@ -385,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn build_huffman_matches_libvorbis_entry_order_tree_claiming() {
+    fn codewords_match_libvorbis_entry_order_tree_claiming() {
         // This is an example with 4 symbols and the lengths [2, 1, 3, 3], traced by hand against `_make_words` in `sharedbook.c`.
         // Entry 0 (length 2) claims the tree first (index order, not length order) and takes "00".
         // Entry 1 (length 1) would normally want "0", but entry 0 just claimed the subtree of that slot.
@@ -394,15 +463,93 @@ mod tests {
         // This is *not* the result of the simple textbook construction grouped by length, which would be 10/0/110/111.
         // The difference between the two results is exactly the bug that this test now protects against.
         let lengths = vec![Some(2), Some(1), Some(3), Some(3)];
-        let huffman = build_huffman(&lengths).expect("a full tree, not an overfull one");
-        assert_eq!(huffman.get(&(2, 0b00)), Some(&0));
-        assert_eq!(huffman.get(&(1, 0b1)), Some(&1));
-        assert_eq!(huffman.get(&(3, 0b010)), Some(&2));
-        assert_eq!(huffman.get(&(3, 0b011)), Some(&3));
+        let codewords = assign_codewords(&lengths).expect("a full tree, not an overfull one");
+        assert_eq!(codewords, [0b00, 0b1, 0b010, 0b011]);
+    }
+
+    /// Reads one codeword of `code` from `r`, one bit at a time, straight from the definition of a prefix code.
+    /// This is the reference for [`Huffman::decode`].
+    fn decode_bit_by_bit(
+        code: &HashMap<(u32, u32), usize>,
+        r: &mut BitReader,
+    ) -> Result<usize, AudioError> {
+        let mut codeword = 0;
+        for length in 1..=32 {
+            codeword = codeword << 1 | u32::from(r.read_bit()?);
+            if let Some(&entry) = code.get(&(length, codeword)) {
+                return Ok(entry);
+            }
+        }
+        Err(AudioError::MalformedVorbisHeader(
+            "no Huffman codeword matched (corrupt stream or codebook)",
+        ))
+    }
+
+    #[test]
+    fn a_codeword_decodes_as_when_its_bits_are_read_one_at_a_time() {
+        // Numbers that look random and are the same at every run.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 32) % u64::from(below)) as u32
+        };
+        // What was seen: codewords from the table, long codewords, ends of packet, and bits that match nothing.
+        let mut seen = [0; 4];
+        for round in 0..300u32 {
+            // Lengths up to 4, up to 14, or up to 32 bits, with some entries that are not used.
+            // The entries whose codeword does not fit in the tree are left out.
+            let longest = [4, 14, 32][round as usize % 3];
+            let mut lengths: Vec<Option<u8>> = Vec::new();
+            for _ in 0..random(200) {
+                let length = (random(5) != 0).then(|| random(longest) as u8 + 1);
+                lengths.push(length);
+                if assign_codewords(&lengths).is_err() {
+                    lengths.pop();
+                }
+            }
+            let codewords = assign_codewords(&lengths).unwrap();
+            let used = || (0..lengths.len()).filter_map(|entry| Some((entry, lengths[entry]?)));
+            let reference: HashMap<(u32, u32), usize> = used()
+                .map(|(entry, length)| ((u32::from(length), codewords[entry]), entry))
+                .collect();
+            let huffman = Huffman::new(&lengths).unwrap();
+
+            // Each codeword one time, and then random bits.
+            let mut w = BitWriter::new();
+            for (entry, length) in used() {
+                for bit in (0..length).rev() {
+                    w.write_bit(codewords[entry] >> bit & 1 != 0);
+                }
+            }
+            for _ in 0..random(200) {
+                w.write_bit(random(2) != 0);
+            }
+            let packet = w.finish();
+            let (mut fast, mut slow) = (BitReader::new(&packet), BitReader::new(&packet));
+            loop {
+                let expected = decode_bit_by_bit(&reference, &mut slow);
+                assert_eq!(huffman.decode(&mut fast), expected, "{lengths:?}");
+                assert_eq!(fast.peek(), slow.peek());
+                match expected {
+                    Ok(entry) => {
+                        let is_long = lengths[entry].is_some_and(|l| u32::from(l) > TABLE_BITS);
+                        seen[usize::from(is_long)] += 1;
+                    }
+                    Err(AudioError::UnexpectedEof { .. }) => {
+                        seen[2] += 1;
+                        break;
+                    }
+                    Err(_) => seen[3] += 1,
+                }
+            }
+        }
+        assert!(seen.iter().all(|&count| count > 100), "{seen:?}");
     }
 
     /// Builds a minimal, well-formed codebook (unordered lengths, `lookup_type` 0, which means no VQ table).
-    /// Then checks that `decode_scalar` gives back a known sequence of entries that was encoded with the canonical codewords of `build_huffman`.
+    /// Then checks that `decode_scalar` gives back a known sequence of entries that was encoded with the canonical codewords of `assign_codewords`.
     #[test]
     fn parses_and_decodes_an_unordered_lookup_type_0_codebook() {
         let lengths = [Some(2u8), Some(1), Some(3), Some(3)];
@@ -470,7 +617,7 @@ mod tests {
         for lookup_type in [1, 2] {
             let sane = codebook_with_a_lookup_table(lookup_type, one);
             let book = Codebook::parse(&mut BitReader::new(&sane)).expect("should parse");
-            assert_eq!(book.vq_lookup, Some(vec![vec![0.0], vec![1.0]]));
+            assert_eq!(book.vq_lookup, Some(vec![0.0, 1.0]));
 
             let forged = codebook_with_a_lookup_table(lookup_type, past_f32);
             assert_eq!(
@@ -513,7 +660,7 @@ mod tests {
     }
 
     /// The second entry here would get a 33-bit codeword.
-    /// In the past, this used an index one place past the end of the markers of `build_huffman`, and the program panicked.
+    /// In the past, this used an index one place past the end of the markers of `assign_codewords`, and the program panicked.
     /// This happened with a setup header that is 18 bytes long.
     /// The random damage of `tests/vorbis_corruption.rs` never produced such a header.
     #[test]
@@ -583,16 +730,16 @@ mod tests {
             "codebook codeword lengths ask for more codewords than a tree holds",
         ));
         // There are only two one-bit codewords: `0` and `1`.
-        assert_eq!(build_huffman(&[Some(1), Some(1), Some(1)]), overfull);
+        assert_eq!(assign_codewords(&[Some(1), Some(1), Some(1)]), overfull);
         // These two codewords also leave no room below them.
-        assert_eq!(build_huffman(&[Some(1), Some(1), Some(2)]), overfull);
+        assert_eq!(assign_codewords(&[Some(1), Some(1), Some(2)]), overfull);
         // A longer codeword in first position does not create room that does not exist.
         assert_eq!(
-            build_huffman(&[Some(3), Some(1), Some(2), Some(3), Some(3)]),
+            assign_codewords(&[Some(3), Some(1), Some(2), Some(3), Some(3)]),
             overfull
         );
         // Unused entries take no room, so this tree is only full, and not too full.
-        assert!(build_huffman(&[Some(1), None, Some(2), None, Some(2)]).is_ok());
+        assert!(assign_codewords(&[Some(1), None, Some(2), None, Some(2)]).is_ok());
     }
 
     /// In the past, twelve bytes of header became a table of four million codewords.

@@ -119,9 +119,14 @@ impl ResidueSetup {
             let end = (self.end as usize).min(virtual_n);
             let mut interleaved = vec![vec![0.0f32; end.saturating_sub(begin)]];
             self.decode_partitions(r, codebooks, &mut interleaved)?;
-            for (j, &v) in interleaved[0].iter().enumerate() {
-                let virtual_pos = begin + j;
-                out[virtual_pos % channels][virtual_pos / channels] = v;
+            for (ch, values) in out.iter_mut().enumerate() {
+                // The first value of this channel in `interleaved`, and the bin that it belongs to.
+                let first = (ch + channels - begin % channels) % channels;
+                let bin = (begin + first) / channels;
+                let of_channel = interleaved[0].iter().skip(first).step_by(channels);
+                for (slot, &v) in values[bin..].iter_mut().zip(of_channel) {
+                    *slot = v;
+                }
             }
             return Ok(out);
         }
@@ -249,11 +254,10 @@ impl ResidueSetup {
             let mut k = 0;
             while k < partition_size {
                 let vec = book.decode_vector(r)?;
-                for (d, &v) in vec.iter().enumerate() {
-                    let idx = offset + k + d;
-                    if idx < channel.len() {
-                        channel[idx] += v;
-                    }
+                // A vector that goes past the end of the channel is cut there.
+                let rest = channel.get_mut(offset + k..).unwrap_or_default();
+                for (slot, &v) in rest.iter_mut().zip(vec) {
+                    *slot += v;
                 }
                 k += dim;
             }
@@ -471,6 +475,38 @@ mod tests {
             .unwrap();
         assert_eq!(out, vec![vec![0.0, 0.0], vec![2.0, 1.0]]);
         assert_eq!(r.read(3).unwrap(), 0b101);
+    }
+
+    /// A type 2 residue can start and end at any place of the interleaved vector, also between two channels of one bin.
+    #[test]
+    fn a_type_2_residue_puts_each_value_in_its_channel_wherever_it_begins_and_ends() {
+        let (channels, bins) = (3, 4);
+        // Values of 1 and 2 in an order that is not the same from one channel to the next.
+        let value_bit = |place: usize| u8::from([0, 3, 4, 8, 9, 11].contains(&place));
+        for end in 0..=channels * bins {
+            for begin in 0..=end {
+                let (mut residue, codebooks) = two_partition_classword_fixture(2, end as u32, 1);
+                residue.begin = begin as u32;
+                let mut packet = Vec::new();
+                for group in (begin..end).collect::<Vec<_>>().chunks(2) {
+                    packet.push(0); // The classword of the group.
+                    packet.extend(group.iter().map(|&place| value_bit(place)));
+                }
+                let packet = bits(&packet);
+                let out = residue
+                    .decode(&mut BitReader::new(&packet), &codebooks, &[false; 3], bins)
+                    .unwrap();
+                for place in 0..channels * bins {
+                    let expected = if (begin..end).contains(&place) {
+                        1.0 + f32::from(value_bit(place))
+                    } else {
+                        0.0
+                    };
+                    let value = out[place % channels][place / channels];
+                    assert_eq!(value, expected, "place {place} of {begin}..{end}");
+                }
+            }
+        }
     }
 
     /// Type 2 is the opposite.

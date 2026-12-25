@@ -64,9 +64,9 @@ pub struct InverseMdct {
     pre_twiddle: Vec<Complex>,
     /// `exp(-i*pi*(4k+1) / (4M))` for each of the `N/4` outputs of the FFT.
     post_twiddle: Vec<Complex>,
-    /// `exp(-2*pi*i*k / (N/4))` for `k` below `N/8`.
-    /// These values are the roots of unity of the FFT.
-    /// Each stage of the FFT takes one root every `stride` roots.
+    /// The roots of unity of the FFT, for one stage after another.
+    /// The stage that pairs elements `span` apart uses `exp(-2*pi*i*k / (2*span))` for `k` below `span`.
+    /// The roots of a stage are next to each other, so the processor reads them in order and works on several at a time.
     roots: Vec<Complex>,
     /// For each FFT index, the index with its bits in reverse order.
     /// An in-place radix-2 FFT needs its input in this order.
@@ -91,8 +91,12 @@ impl InverseMdct {
             post_twiddle: (0..quarter)
                 .map(|k| rotation(PI * (4 * k + 1) as f64 / (4.0 * m)))
                 .collect(),
-            roots: (0..quarter / 2)
-                .map(|k| rotation(2.0 * PI * k as f64 / quarter as f64))
+            roots: (0..bits)
+                .flat_map(|stage| {
+                    let stride = quarter >> (stage + 1);
+                    let root = move |k| rotation(2.0 * PI * (k * stride) as f64 / quarter as f64);
+                    (0..1 << stage).map(root)
+                })
                 .collect(),
             bit_reversed: (0..quarter)
                 .map(|i| {
@@ -137,14 +141,16 @@ impl InverseMdct {
         // Unfold `u` into the `N` aliased outputs.
         // `y[n]` is the DCT-IV sum at `n + M/2`, folded back into `0..M`.
         let mut out = vec![0.0f32; self.n];
-        for (n, slot) in out.iter_mut().enumerate() {
-            *slot = if n < m / 2 {
-                u[n + m / 2]
-            } else if n < 3 * m / 2 {
-                -u[3 * m / 2 - 1 - n]
-            } else {
-                -u[n - 3 * m / 2]
-            } as f32;
+        let (start, rest) = out.split_at_mut(m / 2);
+        let (middle, end) = rest.split_at_mut(m);
+        for (slot, &value) in start.iter_mut().zip(&u[m / 2..]) {
+            *slot = value as f32;
+        }
+        for (slot, &value) in middle.iter_mut().zip(u.iter().rev()) {
+            *slot = -value as f32;
+        }
+        for (slot, &value) in end.iter_mut().zip(&u) {
+            *slot = -value as f32;
         }
         out
     }
@@ -152,16 +158,16 @@ impl InverseMdct {
     /// The standard iterative radix-2 FFT, on input that is already in bit-reversed order.
     /// The FFT is the forward one: `exp(-2*pi*i*j*k / len)`.
     fn fft_in_place(&self, data: &mut [Complex]) {
-        let len = data.len();
         let mut span = 1;
-        while span < len {
+        let mut roots = self.roots.as_slice();
+        while span < data.len() {
             // The butterflies pair elements that are `span` apart.
-            // The roots of this stage are one root every `stride` roots of the full table.
-            let stride = len / (2 * span);
+            let (of_stage, later) = roots.split_at(span);
+            roots = later;
             for block in data.chunks_exact_mut(2 * span) {
                 let (low, high) = block.split_at_mut(span);
-                for (k, (a, b)) in low.iter_mut().zip(high).enumerate() {
-                    let t = mul(*b, self.roots[k * stride]);
+                for ((a, b), &root) in low.iter_mut().zip(high).zip(of_stage) {
+                    let t = mul(*b, root);
                     *b = (a.0 - t.0, a.1 - t.1);
                     *a = (a.0 + t.0, a.1 + t.1);
                 }
@@ -241,6 +247,42 @@ pub fn asymmetric_window(n: usize, left_taper: usize, right_taper: usize) -> Vec
         };
     }
     w
+}
+
+/// Every window that the blocks of a stream can have.
+/// A stream has two block sizes, so there are only five windows.
+/// They are computed once, because their two sines for each sample cost more than the whole transform of the block.
+pub struct Windows {
+    short: Vec<f32>,
+    /// The windows of a long block.
+    /// The index says whether the block before is long, and whether the block after is long.
+    long: [[Vec<f32>; 2]; 2],
+}
+
+impl Windows {
+    /// `short` and `long` are the two block sizes of the stream.
+    pub fn new(short: usize, long: usize) -> Self {
+        let taper = |neighbour_is_long: bool| {
+            if neighbour_is_long {
+                long / 2
+            } else {
+                short / 2
+            }
+        };
+        let window = |before, after| asymmetric_window(long, taper(before), taper(after));
+        Self {
+            short: asymmetric_window(short, short / 2, short / 2),
+            long: [false, true].map(|before| [false, true].map(|after| window(before, after))),
+        }
+    }
+
+    pub fn short(&self) -> &[f32] {
+        &self.short
+    }
+
+    pub fn long(&self, previous_long: bool, next_long: bool) -> &[f32] {
+        &self.long[usize::from(previous_long)][usize::from(next_long)]
+    }
 }
 
 #[cfg(test)]
@@ -371,6 +413,16 @@ mod tests {
                 _ => assert_eq!(v, 1.0, "w[{i}] should be 1"),
             }
         }
+    }
+
+    #[test]
+    fn the_kept_windows_are_the_windows_of_each_kind_of_block() {
+        let windows = Windows::new(8, 32);
+        assert_eq!(windows.short(), asymmetric_window(8, 4, 4));
+        assert_eq!(windows.long(false, false), asymmetric_window(32, 4, 4));
+        assert_eq!(windows.long(true, false), asymmetric_window(32, 16, 4));
+        assert_eq!(windows.long(false, true), asymmetric_window(32, 4, 16));
+        assert_eq!(windows.long(true, true), asymmetric_window(32, 16, 16));
     }
 
     /// This is the property that TDAC really depends on.

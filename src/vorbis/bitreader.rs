@@ -13,35 +13,51 @@ use crate::error::AudioError;
 
 pub struct BitReader<'a> {
     data: &'a [u8],
-    byte_pos: usize,
-    /// The next bit to read within `data[byte_pos]`, from 0 (least significant) to 7.
-    bit_pos: u32,
+    /// The position of the next bit to read, counted in bits from the start of `data`.
+    position: u64,
 }
 
 impl<'a> BitReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            byte_pos: 0,
-            bit_pos: 0,
-        }
+        Self { data, position: 0 }
     }
 
-    pub fn read_bit(&mut self) -> Result<bool, AudioError> {
-        let Some(&byte) = self.data.get(self.byte_pos) else {
+    /// Returns the next 32 bits and does not move past them.
+    /// The first bit in reading order is bit 0 of the result.
+    /// The bits after the end of the packet are zero.
+    pub fn peek(&self) -> u32 {
+        let start = usize::try_from(self.position / 8).unwrap_or(usize::MAX);
+        let rest = self.data.get(start..).unwrap_or(&[]);
+        // Eight bytes hold the 32 bits wherever these bits start in the first byte.
+        let bytes = match rest.first_chunk::<8>() {
+            Some(bytes) => *bytes,
+            None => {
+                let mut bytes = [0; 8];
+                bytes[..rest.len()].copy_from_slice(rest);
+                bytes
+            }
+        };
+        (u64::from_le_bytes(bytes) >> (self.position % 8)) as u32
+    }
+
+    /// Moves past the next `n` bits.
+    /// If the packet has fewer bits than this, the reader moves to the end of the packet and returns an error.
+    pub fn skip(&mut self, n: u32) -> Result<(), AudioError> {
+        let end = self.data.len() as u64 * 8;
+        self.position += u64::from(n);
+        if self.position > end {
+            self.position = end;
             return Err(AudioError::UnexpectedEof {
-                at: self.byte_pos,
+                at: self.data.len(),
                 needed: 1,
                 len: self.data.len(),
             });
-        };
-        let bit = (byte >> self.bit_pos) & 1;
-        self.bit_pos += 1;
-        if self.bit_pos == 8 {
-            self.bit_pos = 0;
-            self.byte_pos += 1;
         }
-        Ok(bit != 0)
+        Ok(())
+    }
+
+    pub fn read_bit(&mut self) -> Result<bool, AudioError> {
+        Ok(self.read(1)? != 0)
     }
 
     /// Reads `n` (0..=32) bits and builds an integer from them, least significant bit first.
@@ -49,13 +65,9 @@ impl<'a> BitReader<'a> {
     /// Every field of several bits in the Vorbis specification is defined in this way.
     pub fn read(&mut self, n: u32) -> Result<u32, AudioError> {
         debug_assert!(n <= 32, "read() only supports up to 32 bits at once");
-        let mut value: u32 = 0;
-        for i in 0..n {
-            if self.read_bit()? {
-                value |= 1 << i;
-            }
-        }
-        Ok(value)
+        let bits = self.peek();
+        self.skip(n)?;
+        Ok((u64::from(bits) & ((1 << n) - 1)) as u32)
     }
 }
 
@@ -186,6 +198,34 @@ mod tests {
                 len: 1
             }
         );
+    }
+
+    #[test]
+    fn a_read_at_any_place_and_of_any_width_gives_the_bits_one_by_one() {
+        // More than eight bytes, so that both ways to look at the next bits are used.
+        let data: Vec<u8> = (0..13u32).map(|i| (i * 167 + 59) as u8).collect();
+        let bit = |at: usize| u32::from(data[at / 8] >> (at % 8)) & 1;
+        let total = data.len() * 8;
+        for start in 0..=total {
+            for n in 0..=32usize {
+                let mut r = BitReader::new(&data);
+                for _ in 0..start {
+                    r.read_bit().unwrap();
+                }
+                let there = n.min(total - start);
+                let expected = (0..there).fold(0, |value, i| value | bit(start + i) << i);
+                let peeked = u64::from(r.peek()) & ((1 << n) - 1);
+                assert_eq!(peeked, u64::from(expected), "{n} bits at {start}");
+                if there == n {
+                    assert_eq!(r.read(n as u32).unwrap(), expected);
+                    assert_eq!(r.position, (start + n) as u64);
+                } else {
+                    // A read that fails uses up what is left of the packet.
+                    assert!(r.read(n as u32).is_err());
+                    assert_eq!(r.position, total as u64);
+                }
+            }
+        }
     }
 
     #[test]

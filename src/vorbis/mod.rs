@@ -21,9 +21,9 @@
 //!   The decoder only skips them, because nothing in the comment header changes the decoded audio.
 //! - A stream decodes in one of two ways: all at once into a [`crate::Clip`] ([`decode`]), or one packet at a time while it plays ([`Decoder`]).
 //!   Both ways use the same code, so both ways give the same samples.
-//!   Clear code is preferred to fast code everywhere (a `HashMap` for each Huffman code, a new `Vec` for each block).
-//!   Speed was bought in one place only: the inverse MDCT (`mdct::InverseMdct`, with an FFT).
-//!   Without this, a music track took minutes to decode.
+//!   Clear code is preferred to fast code, except in the few places where measurements showed that the time goes:
+//!   the inverse MDCT (`mdct::InverseMdct`, with an FFT), the windows (`mdct::Windows`, computed once), and the Huffman codes (`codebook`, with a table that reads a whole codeword in one step).
+//!   None of this changes a sample: the first, slow form of each of them is still the reference in the tests.
 //! - Any channel count decodes, in the channel order of Vorbis.
 //!   This order is *not* the order of WAV when there are more than two channels: three channels are left, centre, right.
 //!
@@ -48,7 +48,7 @@
 //! These mistakes were found by adding trace output to a libvorbis built locally, and by comparing the traces:
 //! - **Huffman codewords were assigned by the textbook rule** (shortest lengths first).
 //!   Vorbis assigns the codewords in entry order: the lengths are the same, but the codes are different.
-//!   See `codebook::build_huffman`.
+//!   See `codebook::assign_codewords`.
 //! - **The inverse MDCT carried a `4/N` scale** that it must not have.
 //!
 //! These mistakes were found later, by reading `floor1.c`, `res0.c`, `mapping0.c` and the spec next to this code, line by line.
@@ -85,7 +85,7 @@ use bitreader::{BitReader, ilog};
 use codebook::Codebook;
 use floor::Floor1Setup;
 use mapping::{Mapping, Mode};
-use mdct::InverseMdct;
+use mdct::{InverseMdct, Windows};
 use residue::ResidueSetup;
 use std::sync::Arc;
 
@@ -288,8 +288,7 @@ fn is_plausible(pcm: &[f32]) -> bool {
 struct BlockHeader<'a> {
     mapping: &'a Mapping,
     n: usize,
-    left_taper: usize,
-    right_taper: usize,
+    window: &'a [f32],
 }
 
 /// Reads the first fields of an audio packet: the packet type, the mode number, and the two window-shape bits.
@@ -300,6 +299,7 @@ fn read_block_header<'a>(
     r: &mut BitReader,
     id: &headers::IdentificationHeader,
     setup: &'a SetupHeader,
+    windows: &'a Windows,
 ) -> Result<Option<BlockHeader<'a>>, AudioError> {
     if r.read_bit()? {
         return Ok(None);
@@ -314,25 +314,18 @@ fn read_block_header<'a>(
         return Ok(None);
     };
 
-    let short = id.blocksize_0 as usize;
-    let (n, left_taper, right_taper) = if mode.blockflag {
-        let n = id.blocksize_1 as usize;
+    let (n, window) = if mode.blockflag {
         let previous_long = r.read_bit()?;
         let next_long = r.read_bit()?;
-        (
-            n,
-            if previous_long { n / 2 } else { short / 2 },
-            if next_long { n / 2 } else { short / 2 },
-        )
+        (id.blocksize_1, windows.long(previous_long, next_long))
     } else {
-        (short, short / 2, short / 2)
+        (id.blocksize_0, windows.short())
     };
 
     Ok(Some(BlockHeader {
         mapping: &setup.mappings[mode.mapping],
-        n,
-        left_taper,
-        right_taper,
+        n: n as usize,
+        window,
     }))
 }
 
@@ -349,23 +342,21 @@ fn read_block_header<'a>(
 /// A channel is also silent for the block if its decoded values are not audio at all (see [`MAX_BLOCK_PEAK`]).
 fn decode_block(
     packet: &[u8],
-    id: &headers::IdentificationHeader,
-    setup: &SetupHeader,
-    transforms: &[InverseMdct; 2],
+    Headers {
+        id,
+        setup,
+        transforms,
+        windows,
+    }: &Headers,
 ) -> Result<Option<Block>, AudioError> {
     let channels = id.channels as usize;
     let mut r = BitReader::new(packet);
-    let header = match read_block_header(&mut r, id, setup) {
+    let header = match read_block_header(&mut r, id, setup, windows) {
         Ok(Some(header)) => header,
         Ok(None) | Err(AudioError::UnexpectedEof { .. }) => return Ok(None),
         Err(other) => return Err(other),
     };
-    let BlockHeader {
-        mapping,
-        n,
-        left_taper,
-        right_taper,
-    } = header;
+    let BlockHeader { mapping, n, window } = header;
     let half = n / 2;
 
     let mut floor_curves: Vec<Option<Vec<f32>>> = Vec::with_capacity(channels);
@@ -404,20 +395,15 @@ fn decode_block(
 
     // The decoder undoes the steps in the reverse of the order in which the encoder applied them.
     for step in mapping.coupling.iter().rev() {
-        // `i` is an index into two *different* rows of `residue` at the same time (the magnitude channel and the angle channel), and both rows are changed.
-        // An iterator would need to split the outer Vec around both rows first, and that is harder to read than the index.
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..half {
-            let (m, a) = mapping::decouple(
-                residue[step.magnitude_channel][i],
-                residue[step.angle_channel][i],
-            );
-            residue[step.magnitude_channel][i] = m;
-            residue[step.angle_channel][i] = a;
+        // Both rows change at the same time, so one of them is taken out of `residue` for the time of the loop.
+        // The two channels are never the same channel (see `SetupHeader::check_references`).
+        let mut angles = std::mem::take(&mut residue[step.angle_channel]);
+        for (m, a) in residue[step.magnitude_channel].iter_mut().zip(&mut angles) {
+            (*m, *a) = mapping::decouple(*m, *a);
         }
+        residue[step.angle_channel] = angles;
     }
 
-    let window = mdct::asymmetric_window(n, left_taper, right_taper);
     let pcm = floor_curves
         .iter()
         .zip(&residue)
@@ -428,8 +414,10 @@ fn decode_block(
                     .iter()
                     .find(|transform| transform.block_size() == n)
                     .expect("a block is one of the stream's two sizes");
-                let time = transform.transform(&spectrum);
-                let pcm: Vec<f32> = time.iter().zip(&window).map(|(&t, &w)| t * w).collect();
+                let mut pcm = transform.transform(&spectrum);
+                for (sample, &w) in pcm.iter_mut().zip(window) {
+                    *sample *= w;
+                }
                 if is_plausible(&pcm) {
                     pcm
                 } else {
@@ -450,6 +438,7 @@ struct Headers {
     setup: SetupHeader,
     /// One inverse MDCT for each block size.
     transforms: [InverseMdct; 2],
+    windows: Windows,
 }
 
 impl Headers {
@@ -469,10 +458,12 @@ impl Headers {
             InverseMdct::new(id.blocksize_0 as usize),
             InverseMdct::new(id.blocksize_1 as usize),
         ];
+        let windows = Windows::new(id.blocksize_0 as usize, id.blocksize_1 as usize);
         Ok(Self {
             id,
             setup,
             transforms,
+            windows,
         })
     }
 }
@@ -554,10 +545,13 @@ impl Overlap {
                 .min(usize::try_from(total - self.emitted.min(total)).unwrap_or(usize::MAX)),
             None => completed,
         };
-        out.reserve(wanted * self.pending.len());
-        for i in 0..wanted {
-            for channel in &self.pending {
-                out.push(channel[i]);
+        let channels = self.pending.len();
+        let start = out.len();
+        out.resize(start + wanted * channels, 0.0);
+        for (ch, channel) in self.pending.iter().enumerate() {
+            let slots = out[start..].iter_mut().skip(ch).step_by(channels);
+            for (slot, &sample) in slots.zip(&channel[..wanted]) {
+                *slot = sample;
             }
         }
         self.emitted += wanted as u64;
@@ -586,8 +580,7 @@ pub fn decode(packets: &[Vec<u8>], total_frames: Option<u64>) -> Result<Clip, Au
     let mut overlap = Overlap::new(headers.id.channels as usize, total_frames);
     let mut samples = Vec::new();
     for packet in &packets[3..] {
-        if let Some(block) = decode_block(packet, &headers.id, &headers.setup, &headers.transforms)?
-        {
+        if let Some(block) = decode_block(packet, &headers)? {
             overlap.push(&block, &mut samples);
         }
     }
@@ -661,12 +654,7 @@ impl Decoder {
                 return Ok(None);
             };
             self.next_packet += 1;
-            let Headers {
-                id,
-                setup,
-                transforms,
-            } = &*self.headers;
-            if let Some(block) = decode_block(packet, id, setup, transforms)? {
+            if let Some(block) = decode_block(packet, &self.headers)? {
                 self.overlap.push(&block, &mut frames);
             }
         }
