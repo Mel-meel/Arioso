@@ -66,6 +66,7 @@
 //! The game only says what happened.
 //! An [`Event`] says what sound this makes, with its variations (`event.rs`; see [`AudioEngine::post_event`]).
 //! An [`Event`] can also be music, and the sound of the music is then decoded while it plays ([`StreamSound`]).
+//! The engine tells the game which sounds have ended, and why ([`AudioEngine::ended_voices`]).
 //! A game also does not need to say how loud or how muffled the sounds must be.
 //! The game only gives the current value of a few numbers, for example a speed or a depth.
 //! Curves turn these numbers into gains and effect settings (`parameter.rs`; see [`AudioEngine::bind`]).
@@ -103,6 +104,7 @@ mod downmix;
 mod edit;
 mod effect;
 mod emitter;
+mod ended;
 mod error;
 mod event;
 mod history;
@@ -144,6 +146,7 @@ pub use effect::{
     MAX_BUS_EFFECTS, Processor, Reverb,
 };
 pub use emitter::EmitterId;
+pub use ended::{EndReason, EndedVoice, MAX_ENDED_VOICES};
 pub use error::AudioError;
 pub use event::{Event, EventId, EventSound, StreamSound};
 pub use history::{
@@ -421,8 +424,40 @@ impl AudioEngine {
     /// Returns whether the voice `id` still plays, or will play very soon.
     /// The answer is `false` when a one-shot or a non-looping stream has played to its end, or after [`AudioEngine::stop`] has taken effect.
     /// With this function, a caller learns that one piece of music has ended and that it is time to start the next piece.
+    /// To learn this without asking for each voice, see [`AudioEngine::ended_voices`].
     pub fn is_voice_active(&self, id: VoiceId) -> bool {
         self.control().has_voice(id)
+    }
+
+    /// Returns the voices that have ended since the last call, oldest first.
+    /// Each voice comes with its event, its emitter, and the reason why it ended (see [`EndedVoice`]).
+    /// A game calls this function when it wants, most often one time per frame, for example to say the next line of a dialogue after the line that has just ended:
+    ///
+    /// ```no_run
+    /// # use arioso::{AudioEngine, EndReason, Event, VoicePosition};
+    /// # let engine = AudioEngine::new();
+    /// # let (question, answer) = (engine.create_event(Event::default()), engine.create_event(Event::default()));
+    /// engine.post_event(question, VoicePosition::Fixed);
+    /// // Then, at each frame:
+    /// for ended in engine.ended_voices() {
+    ///     if ended.event == Some(question) && ended.why != EndReason::Stopped {
+    ///         engine.post_event(answer, VoicePosition::Fixed);
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Every voice that the engine gives out comes here one time, also a voice that never played (see [`EndReason::NotPlayed`]).
+    /// So a game that waits for the end of a sound does not wait for ever, even on a machine that has no sound at all.
+    /// A sound that loops comes here only when it is stopped, and not each time it starts again.
+    ///
+    /// The engine learns that a voice has ended at the end of the buffer in which it ended, a few milliseconds later at most.
+    /// The voices that ended in the same buffer come in no particular order.
+    /// [`AudioEngine::is_voice_active`] is already `false` for each voice that comes here.
+    ///
+    /// Each voice is given one time only, so one part of the program must call this function, and tell the other parts.
+    /// A program that does not need this can leave it: the engine keeps the last [`MAX_ENDED_VOICES`] voices that ended, and forgets the others.
+    pub fn ended_voices(&self) -> Vec<EndedVoice> {
+        self.control().take_ended()
     }
 
     /// The access to the mixer.
@@ -713,6 +748,7 @@ impl AudioEngine {
         let id = VoiceId::new();
         let Some(sample_rate) = self.device_sample_rate else {
             // There is nothing to play the clip to, so do not convert the clip without need.
+            self.control().never_plays(id, None, None);
             return id;
         };
         // The mixer gets a clip at the sample rate of the device, so that the audio thread only copies the clip (see `prepared.rs`).
@@ -859,6 +895,7 @@ impl AudioEngine {
         let id = VoiceId::new();
         let Some(sample_rate) = self.device_sample_rate else {
             // There is nothing to decode the stream for, so do not start the thread.
+            self.control().never_plays(id, None, None);
             return id;
         };
         match stream::spawn_feeder(source, playback.looping, sample_rate) {
@@ -879,6 +916,7 @@ impl AudioEngine {
             }),
             Err(err) => {
                 warning::warn(format_args!("cannot start an audio stream thread: {err}"));
+                self.control().never_plays(id, None, None);
             }
         }
         id
@@ -1008,6 +1046,7 @@ impl AudioEngine {
         let id = VoiceId::new();
         let Some(sample_rate) = self.device_sample_rate else {
             // There is nothing to play the event to.
+            self.control().never_plays(id, Some(event), None);
             return id;
         };
         self.start_instance(id, event, position, None, sample_rate);
@@ -1020,11 +1059,10 @@ impl AudioEngine {
     /// An event that is posted on an emitter that is gone makes no sound.
     pub fn post_event_on(&self, emitter: EmitterId, event: EventId) -> VoiceId {
         let id = VoiceId::new();
-        let Some(sample_rate) = self.device_sample_rate else {
-            return id;
-        };
         // The code releases the access to the mixer here, and takes the access again later to start the instance.
-        let Some(position) = self.control().emitter_place(emitter) else {
+        let place = self.control().emitter_place(emitter);
+        let (Some(sample_rate), Some(position)) = (self.device_sample_rate, place) else {
+            self.control().never_plays(id, Some(event), Some(emitter));
             return id;
         };
         self.start_instance(id, event, position, Some(emitter), sample_rate);
@@ -1039,8 +1077,11 @@ impl AudioEngine {
         emitter: Option<EmitterId>,
         sample_rate: u32,
     ) {
-        let Some(shot) = self.control().draw_event(event) else {
-            return;
+        let never_plays = || self.control().never_plays(id, Some(event), emitter);
+        // The code releases the access to the mixer before `never_plays` takes it.
+        let drawn = self.control().draw_event(event);
+        let Some(shot) = drawn else {
+            return never_plays();
         };
         // The sound is made ready here without blocking the calls of the other threads into the engine.
         // A clip is converted, if the clip needs it.
@@ -1054,14 +1095,14 @@ impl AudioEngine {
                     Ok(source) => source,
                     Err(error) => {
                         warning::warn(format_args!("cannot open an event's stream: {error:?}"));
-                        return;
+                        return never_plays();
                     }
                 };
                 match stream::spawn_feeder(source, shot.looping, sample_rate) {
                     Ok(reader) => Playing::Stream(reader),
                     Err(error) => {
                         warning::warn(format_args!("cannot start an audio stream thread: {error}"));
-                        return;
+                        return never_plays();
                     }
                 }
             }
@@ -1558,6 +1599,275 @@ mod tests {
         assert_eq!(engine.control.lock().unwrap().pending_command_count(), 0);
         assert!(!engine.is_voice_active(voice));
         assert_eq!(engine.active_voice_count(), 0);
+    }
+
+    /// Returns why each voice of `ended` ended, for the voices of `voices`, in this order.
+    /// Checks that `ended` holds these voices, each one time, and no other voice.
+    fn reasons(ended: &[EndedVoice], voices: &[VoiceId]) -> Vec<EndReason> {
+        assert_eq!(ended.len(), voices.len(), "{ended:?}");
+        let why = |voice| ended.iter().find(|ended| ended.voice == voice).unwrap().why;
+        voices.iter().map(|&voice| why(voice)).collect()
+    }
+
+    #[test]
+    fn the_engine_says_which_voices_ended_and_why() {
+        use EndReason::{Finished, NotPlayed, Stopped};
+        let engine = AudioEngine::offline(48_000);
+        // A sound of 100 frames.
+        let clip = Arc::new(Clip {
+            samples: vec![0.5; 100],
+            sample_rate: 48_000,
+            channels: 1,
+        });
+        let mix = |frames: usize| engine.render(&mut vec![0.0; 2 * frames]);
+        let fixed = VoicePosition::Fixed;
+        assert_eq!(engine.ended_voices(), []);
+
+        let short = engine.play_one_shot(clip.clone(), fixed, 1.0);
+        let unheard = engine.play_one_shot(clip.clone(), fixed, 0.0);
+        let stopped = engine.play_looping(clip.clone(), fixed, 1.0);
+        let faded = engine.play_looping(clip.clone(), fixed, 1.0);
+        let hum = engine.play_looping(clip.clone(), fixed, 1.0);
+        mix(50);
+        assert_eq!(engine.ended_voices(), []);
+        engine.stop(stopped);
+        engine.fade_out(faded, 0.01);
+        mix(60);
+        // The two sounds have played to their end, and the fade of 480 frames is not over.
+        let ended = engine.ended_voices();
+        assert_eq!(
+            reasons(&ended, &[short, unheard, stopped]),
+            [Finished, Finished, Stopped]
+        );
+        assert!(
+            ended
+                .iter()
+                .all(|ended| ended.event.is_none() && ended.emitter.is_none())
+        );
+        // Each voice is given one time.
+        assert_eq!(engine.ended_voices(), []);
+        mix(480);
+        assert_eq!(reasons(&engine.ended_voices(), &[faded]), [Stopped]);
+
+        // A sound that ends before its fade out does was still stopped by the program.
+        let fading = engine.play_one_shot(clip.clone(), fixed, 1.0);
+        mix(50);
+        engine.fade_out(fading, 10.0);
+        mix(60);
+        assert_eq!(reasons(&engine.ended_voices(), &[fading]), [Stopped]);
+        // And a sound that ends during its fade in played to its end.
+        let rising = Playback {
+            fade_in: 10.0,
+            ..Playback::default()
+        };
+        let rising = engine.play_clip_with(clip.clone(), rising);
+        mix(110);
+        assert_eq!(reasons(&engine.ended_voices(), &[rising]), [Finished]);
+
+        // The voices of events come with their event and their emitter.
+        let step = engine.create_event(Event {
+            sounds: vec![clip.clone().into()],
+            ..Event::default()
+        });
+        let npc = engine.create_emitter(Position::ZERO);
+        let voice = engine.post_event_on(npc, step);
+        mix(110);
+        let expected = EndedVoice {
+            voice,
+            event: Some(step),
+            emitter: Some(npc),
+            why: Finished,
+        };
+        assert_eq!(engine.ended_voices(), [expected]);
+        // An emitter that is removed while its voice plays is no longer named.
+        let voice = engine.post_event_on(npc, step);
+        mix(50);
+        engine.remove_emitter(npc);
+        mix(60);
+        let expected = EndedVoice {
+            voice,
+            emitter: None,
+            ..expected
+        };
+        assert_eq!(engine.ended_voices(), [expected]);
+
+        // What cannot play is said at once, before the engine mixes anything.
+        let silent = engine.create_event(Event::default());
+        let voices = [
+            engine.post_event(silent, fixed),
+            engine.post_event_on(npc, step),
+        ];
+        let ended = engine.ended_voices();
+        assert_eq!(reasons(&ended, &voices), [NotPlayed, NotPlayed]);
+        assert_eq!(ended[0].event, Some(silent));
+        assert_eq!((ended[1].event, ended[1].emitter), (Some(step), None));
+        assert!(engine.is_voice_active(hum));
+    }
+
+    #[test]
+    fn an_engine_with_no_output_says_that_nothing_played() {
+        let engine = AudioEngine::without_output();
+        let clip = Arc::new(Clip {
+            samples: vec![0.5; 100],
+            sample_rate: 48_000,
+            channels: 1,
+        });
+        let event = engine.create_event(Event {
+            sounds: vec![clip.clone().into()],
+            ..Event::default()
+        });
+        let npc = engine.create_emitter(Position::ZERO);
+        let fixed = VoicePosition::Fixed;
+        let voices = [
+            engine.play_one_shot(clip.clone(), fixed, 1.0),
+            engine.play_stream(synth_stream(), fixed, false, 1.0),
+            engine.post_event(event, fixed),
+            engine.post_event_on(npc, event),
+        ];
+        let ended = engine.ended_voices();
+        assert_eq!(reasons(&ended, &voices), [EndReason::NotPlayed; 4]);
+        assert_eq!((ended[3].event, ended[3].emitter), (Some(event), Some(npc)));
+        assert_eq!(engine.ended_voices(), []);
+    }
+
+    /// A stream that ends at once.
+    fn synth_stream() -> impl FrameSource {
+        struct Empty;
+        impl FrameSource for Empty {
+            fn channels(&self) -> u16 {
+                1
+            }
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn next_frames(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
+                Ok(None)
+            }
+            fn rewind(&mut self) {}
+        }
+        Empty
+    }
+
+    #[test]
+    fn a_voice_with_no_room_and_a_voice_that_made_room_say_so() {
+        let engine = AudioEngine::offline(48_000);
+        let clip = Arc::new(Clip {
+            samples: vec![0.5; 4800],
+            sample_rate: 48_000,
+            channels: 1,
+        });
+        let play = |priority| {
+            let playback = Playback {
+                priority,
+                looping: true,
+                ..Playback::default()
+            };
+            engine.play_clip_with(clip.clone(), playback)
+        };
+        let mix = || engine.render(&mut [0.0; 64]);
+        let full: Vec<VoiceId> = (0..MAX_VOICES).map(|_| play(Priority::NORMAL)).collect();
+        mix();
+        assert_eq!(engine.ended_voices(), []);
+        let refused = play(Priority::NORMAL);
+        let taken = play(Priority::HIGH);
+        mix();
+        let ended = engine.ended_voices();
+        assert_eq!(ended.len(), 2);
+        let why = |voice| {
+            ended
+                .iter()
+                .find(|ended| ended.voice == voice)
+                .map(|e| e.why)
+        };
+        assert_eq!(why(refused), Some(EndReason::NotPlayed));
+        assert_eq!(why(taken), None);
+        let cut = ended.iter().find(|ended| ended.voice != refused).unwrap();
+        assert!(full.contains(&cut.voice));
+        assert_eq!(cut.why, EndReason::Replaced);
+    }
+
+    #[test]
+    fn every_voice_ends_one_time_and_not_before_it_is_over() {
+        let engine = AudioEngine::offline(48_000);
+        // Numbers that look random and are the same at every run.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) % below
+        };
+        let clip = |frames| {
+            Arc::new(Clip {
+                samples: vec![0.25; frames],
+                sample_rate: 48_000,
+                channels: 1,
+            })
+        };
+        let clips = [clip(1), clip(300), clip(5000)];
+        let world = engine.create_bus(BusId::MASTER).unwrap();
+        let event = engine.create_event(Event {
+            sounds: vec![clips[1].clone().into()],
+            bus: world,
+            ..Event::default()
+        });
+        let empty = engine.create_event(Event::default());
+        engine.set_bus_voice_limit(BusId::MASTER, Some(4));
+        let mut playing: Vec<VoiceId> = Vec::new();
+        let (mut given, mut ended) = (0, 0);
+        let mut take = |playing: &mut Vec<VoiceId>| {
+            for over in engine.ended_voices() {
+                assert!(!engine.is_voice_active(over.voice));
+                let place = playing.iter().position(|&voice| voice == over.voice);
+                playing.swap_remove(place.expect("a voice that has not ended yet"));
+                ended += 1;
+            }
+            // Every other voice is still active.
+            assert_eq!(engine.active_voice_count(), playing.len());
+            ended
+        };
+        for _ in 0..3000 {
+            let position = VoicePosition::Fixed;
+            match random(9) {
+                0 | 1 => {
+                    let playback = Playback {
+                        looping: random(4) == 0,
+                        bus: if random(2) == 0 { world } else { BusId::MASTER },
+                        ..Playback::default()
+                    };
+                    let clip = clips[random(3) as usize].clone();
+                    playing.push(engine.play_clip_with(clip, playback));
+                    given += 1;
+                }
+                2 => {
+                    playing.push(engine.post_event(event, position));
+                    given += 1;
+                }
+                3 => {
+                    playing.push(engine.post_event(empty, position));
+                    given += 1;
+                }
+                4 if !playing.is_empty() => {
+                    engine.stop(playing[random(playing.len() as u64) as usize]);
+                }
+                5 if !playing.is_empty() => {
+                    let voice = playing[random(playing.len() as u64) as usize];
+                    engine.fade_out(voice, random(10) as f32 / 1000.0);
+                }
+                6 => engine.set_bus_paused(world, random(2) == 0),
+                7 => {
+                    take(&mut playing);
+                }
+                _ => engine.render(&mut vec![0.0; 2 * random(600) as usize]),
+            }
+        }
+        engine.set_bus_paused(world, false);
+        for &voice in &playing {
+            engine.stop(voice);
+        }
+        engine.render(&mut [0.0; 1024]);
+        assert_eq!(take(&mut playing), given);
+        assert!(playing.is_empty() && given > 1000, "{given}");
     }
 
     #[test]
@@ -2975,6 +3285,9 @@ mod tests {
         mix_left(&engine, 256, 48_000);
         assert!(!engine.is_voice_active(voice));
         assert_eq!(engine.active_voice_count(), 0);
+        let ended = engine.ended_voices();
+        assert_eq!(reasons(&ended, &[voice]), [EndReason::NotPlayed]);
+        assert_eq!(ended[0].event, Some(event));
 
         // With no device, nothing is opened at all.
         let (sound, opened) = steady_stream();

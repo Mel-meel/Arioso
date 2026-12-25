@@ -54,6 +54,7 @@ use crate::clip::Clip;
 use crate::downmix::{fold, stereo_gains};
 use crate::effect::{Effect, EffectError, EffectId, EffectTable, Processor, Unit};
 use crate::emitter::{EmitterId, Emitters};
+use crate::ended::{EndReason, Ended, EndedVoice};
 use crate::event::{Event, EventId, Events, Shot};
 use crate::memory;
 use crate::parameter::{
@@ -593,6 +594,11 @@ impl Fade {
         self
     }
 
+    /// The voice was asked to fade out: the level goes down, or it is already at silence.
+    fn leaving(&self) -> bool {
+        self.per_second < 0.0 || self.over()
+    }
+
     /// Goes `frames` frames further at `rate` frames per second.
     /// Returns the number of these frames during which the fade was still moving.
     /// This number is smaller than `frames` if the fade reached its end.
@@ -802,6 +808,22 @@ impl Voice {
     fn waits(&self, flow: Flow) -> bool {
         flow == Flow::Frozen || (self.fresh && flow == Flow::Stopping)
     }
+
+    /// Why the mixer sent this voice back.
+    fn why_it_ended(&self) -> EndReason {
+        if self.finished {
+            if self.stopping || self.fade.leaving() {
+                EndReason::Stopped
+            } else {
+                EndReason::Finished
+            }
+        } else if self.fresh {
+            // The list of voices was full, and the voice did not get a place, or lost its place before the first block.
+            EndReason::NotPlayed
+        } else {
+            EndReason::Replaced
+        }
+    }
 }
 
 /// The time that a voice takes to move from one gain to another gain (or to silence, when the voice is stopped), instead of jumping to the new gain.
@@ -912,6 +934,8 @@ pub struct MixerControl {
     backlog: VecDeque<AudioCommand>,
     /// The things that the mixer has finished with, which are dropped here.
     retired: spsc::Receiver<Retired>,
+    /// The voices that came back, for the program to ask for (see `crate::ended`).
+    ended: Ended,
     /// The voices that were started and have not yet come back.
     /// These voices are playing, are about to play, or are fading out after a `Stop`.
     live: HashSet<VoiceId>,
@@ -1038,7 +1062,13 @@ impl MixerControl {
             match retired {
                 Retired::Voice(voice) => {
                     self.live.remove(&voice.id);
-                    self.instances.remove(&voice.id);
+                    let instance = self.instances.remove(&voice.id);
+                    self.ended.add(EndedVoice {
+                        voice: voice.id,
+                        event: instance.as_ref().map(|instance| instance.event),
+                        emitter: instance.and_then(|instance| instance.emitter),
+                        why: voice.why_it_ended(),
+                    });
                 }
                 // The bus is dropped with the memory that the bus mixed in, and with its effects.
                 Retired::Bus(bus) => drop(bus),
@@ -1751,6 +1781,28 @@ impl MixerControl {
         self.live.contains(&id)
     }
 
+    /// Writes down that `voice` will never play, because the control has nothing to send to the mixer for it.
+    /// `event` and `emitter` are what the program asked for.
+    pub fn never_plays(
+        &mut self,
+        voice: VoiceId,
+        event: Option<EventId>,
+        emitter: Option<EmitterId>,
+    ) {
+        self.ended.add(EndedVoice {
+            voice,
+            event,
+            emitter: emitter.filter(|&id| self.emitters.get(id).is_some()),
+            why: EndReason::NotPlayed,
+        });
+    }
+
+    /// The voices that have ended since the last call, oldest first.
+    pub fn take_ended(&mut self) -> Vec<EndedVoice> {
+        self.collect();
+        self.ended.take()
+    }
+
     /// The number of voices that the mixer mixed in the last block that the mixer filled.
     /// These are the voices that are heard, not all the voices that are playing.
     pub fn audible_voice_count(&self) -> usize {
@@ -2294,6 +2346,7 @@ impl Mixer {
             commands: command_sender,
             backlog: VecDeque::new(),
             retired: retired_receiver,
+            ended: Ended::default(),
             live: HashSet::new(),
             buses: BusTable::new(),
             effects: EffectTable::new(),

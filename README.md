@@ -36,6 +36,9 @@ The other systems that `cpal` reaches should work, but the crate was not tested 
 - **Fades**: a sound comes in or goes out over the time that the game gives.
   The fade uses equal power, so two pieces of music can cross with no drop of loudness between them.
   An event says how its own instances fade.
+- **Ends of sounds**: the engine tells the game which sounds have ended since the last time it asked, and why.
+  A sound can have played to its end, or it was stopped, or it was cut off for a sound that matters more, or it never played.
+  So a game can say one line of a dialogue after another.
 - **Buses**: the engine mixes sounds through a graph of sub-mixes ("music", "effects", ...).
   Each sub-mix is a bus and has its own gain.
   The buses are nested down to a master bus, and there are sends between buses.
