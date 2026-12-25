@@ -60,6 +60,12 @@ pub trait FrameSource: Send + 'static {
     /// Goes back to the start, so that the next [`FrameSource::next_frames`] returns the first run again.
     /// A looping stream repeats in this way.
     fn rewind(&mut self);
+    /// The length of the whole source in frames, if the source knows it before it is decoded.
+    /// The engine only uses it to say how long the sound is (see [`VoiceProgress`](crate::VoiceProgress)).
+    /// If the source does not know it, the engine learns the length when it has decoded the source to its end.
+    fn frame_count(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl FrameSource for Box<dyn FrameSource> {
@@ -77,6 +83,10 @@ impl FrameSource for Box<dyn FrameSource> {
 
     fn rewind(&mut self) {
         (**self).rewind()
+    }
+
+    fn frame_count(&self) -> Option<u64> {
+        (**self).frame_count()
     }
 }
 
@@ -96,6 +106,10 @@ impl FrameSource for crate::vorbis::Decoder {
     fn rewind(&mut self) {
         crate::vorbis::Decoder::rewind(self)
     }
+
+    fn frame_count(&self) -> Option<u64> {
+        crate::vorbis::Decoder::frame_count(self)
+    }
 }
 
 /// The data that the two ends of a stream share.
@@ -113,6 +127,11 @@ struct Shared {
     ended: AtomicBool,
     /// The reader is done, and nothing will ever be read again.
     closed: AtomicBool,
+    /// The length of the source in seconds, as the bits of an `f64`: what the source says of itself, and then what the feeder counted.
+    /// 0 means that the length is not known.
+    length: AtomicU64,
+    /// The same for one lap of a stream that loops, from the moment when the feeder has counted a whole lap.
+    lap: AtomicU64,
 }
 
 impl Shared {
@@ -161,6 +180,8 @@ pub fn channel(sample_rate: u32, channels: u16) -> (StreamWriter, StreamReader) 
         released: AtomicU64::new(0),
         ended: AtomicBool::new(false),
         closed: AtomicBool::new(false),
+        length: AtomicU64::new(0),
+        lap: AtomicU64::new(0),
     });
     let writer = StreamWriter {
         shared: shared.clone(),
@@ -211,6 +232,17 @@ impl StreamWriter {
         !shared.closed.load(Ordering::Acquire)
     }
 
+    /// Says how long the source is, in seconds.
+    fn set_length(&self, seconds: f64) {
+        store_seconds(&self.shared.length, seconds);
+    }
+
+    /// Says how long each lap of the source is, in seconds.
+    /// The feeder says this before it writes the first frame of the second lap, so the reader is still in the first lap.
+    fn set_lap(&self, seconds: f64) {
+        store_seconds(&self.shared.lap, seconds);
+    }
+
     /// Marks the stream as finished.
     /// When the reader has taken everything that was written, the voice of the reader ends.
     pub fn end(self) {
@@ -218,7 +250,41 @@ impl StreamWriter {
     }
 }
 
+/// Writes a time that [`StreamTiming`] reads.
+fn store_seconds(to: &AtomicU64, seconds: f64) {
+    if seconds.is_finite() {
+        to.store(seconds.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// What is known about the length of a stream, for a thread that does not hold the reader.
+pub struct StreamTiming {
+    shared: Arc<Shared>,
+}
+
+impl StreamTiming {
+    fn seconds(from: &AtomicU64) -> Option<f64> {
+        Some(f64::from_bits(from.load(Ordering::Relaxed))).filter(|&seconds| seconds > 0.0)
+    }
+
+    /// The length of the source in seconds, if it is known.
+    pub fn length(&self) -> Option<f64> {
+        Self::seconds(&self.shared.length)
+    }
+
+    /// The length of one lap in seconds, if the stream loops and the feeder has decoded a whole lap.
+    pub fn lap(&self) -> Option<f64> {
+        Self::seconds(&self.shared.lap)
+    }
+}
+
 impl StreamReader {
+    pub fn timing(&self) -> StreamTiming {
+        StreamTiming {
+            shared: self.shared.clone(),
+        }
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -318,12 +384,14 @@ fn feed(
     // Such a run must not wait for room in the ring to write nothing.
     let write = |frames: &[f32]| frames.is_empty() || writer.write(frames);
 
-    // This protects against a loop that never ends, on a source that rewinds to nothing.
-    let mut wrote_since_rewind = false;
+    // The number of samples since the start of the source, which gives the length of the source at its end.
+    // This also protects against a loop that never ends, on a source that rewinds to nothing.
+    let mut since_rewind = 0;
+    let per_second = f64::from(source.sample_rate()) * f64::from(source.channels());
     loop {
         match source.next_frames() {
             Ok(Some(frames)) => {
-                wrote_since_rewind |= !frames.is_empty();
+                since_rewind += frames.len() as u64;
                 let frames = match &mut resampler {
                     Some(resampler) => resampler.push(&frames),
                     None => frames,
@@ -332,11 +400,15 @@ fn feed(
                     return;
                 }
             }
-            Ok(None) if looping && wrote_since_rewind => {
+            Ok(None) if looping && since_rewind > 0 => {
+                writer.set_lap(since_rewind as f64 / per_second);
                 source.rewind();
-                wrote_since_rewind = false;
+                since_rewind = 0;
             }
-            Ok(None) => break,
+            Ok(None) => {
+                writer.set_length(since_rewind as f64 / per_second);
+                break;
+            }
             Err(err) => {
                 crate::warning::warn(format_args!("audio stream stopped: {err}"));
                 break;
@@ -375,6 +447,9 @@ pub fn spawn_feeder(
         None => source.sample_rate(),
     };
     let (writer, reader) = channel(stream_rate, source.channels());
+    if let Some(frames) = source.frame_count() {
+        writer.set_length(frames as f64 / f64::from(source.sample_rate()));
+    }
     thread::Builder::new()
         .name("audio-stream".into())
         .spawn(move || feed(source, writer, looping, resampler))?;

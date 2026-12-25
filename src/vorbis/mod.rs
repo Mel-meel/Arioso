@@ -636,6 +636,11 @@ impl Decoder {
         }
     }
 
+    /// The true length of the stream in frames, when the container records it.
+    pub fn frame_count(&self) -> Option<u64> {
+        self.total_frames
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.headers.id.sample_rate
     }

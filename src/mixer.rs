@@ -61,6 +61,7 @@ use crate::parameter::{
     BindingId, Curve, ParameterError, ParameterId, Parameters, Setting, Target,
 };
 use crate::profile::{EventProfile, Meters, ParameterProfile, Profile};
+use crate::progress::{Following, SharedPlayhead, VoiceProgress};
 use crate::resample::Kernel;
 use crate::space::{Position, Velocity};
 use crate::spatial::{
@@ -353,14 +354,6 @@ pub enum AudioCommand {
 }
 
 impl AudioCommand {
-    /// The voice that this command starts, if this command starts a voice.
-    fn started_voice(&self) -> Option<VoiceId> {
-        match self {
-            AudioCommand::Play { id, .. } | AudioCommand::PlayStream { id, .. } => Some(*id),
-            _ => None,
-        }
-    }
-
     /// Whether this command adds or removes a bus.
     /// After such a command, a slot may no longer hold the bus that the slot held before.
     fn reuses_slots(&self) -> bool {
@@ -369,6 +362,13 @@ impl AudioCommand {
             AudioCommand::CreateBus { .. } | AudioCommand::RemoveBus(_)
         )
     }
+}
+
+/// A command on its way to the audio thread.
+struct Queued {
+    command: AudioCommand,
+    /// Where the mixer writes how far the voice has come, if the command starts a voice.
+    playhead: Option<SharedPlayhead>,
 }
 
 /// Where the audio of a voice comes from.
@@ -406,6 +406,8 @@ struct Voice {
     /// The playhead of a clip wraps around when the clip loops.
     /// The playhead of a stream only grows.
     playhead: f64,
+    /// Where the mixer writes the playhead at the end of each buffer, for the control.
+    shared_playhead: Option<SharedPlayhead>,
     /// The left and right gains (voice gain multiplied by panning) at the end of the previous buffer.
     /// The value is `None` until the voice has been mixed one time.
     /// Each buffer moves smoothly from these gains to its own gains, see [`DECLICK_SECONDS`].
@@ -776,6 +778,7 @@ impl Voice {
             started: 0,
             fresh: true,
             playhead: 0.0,
+            shared_playhead: None,
             // A voice that fades in does start from silence.
             settled_gains: (fade != Fade::NONE).then_some((0.0, 0.0)),
             target: (0.0, 0.0),
@@ -902,7 +905,7 @@ pub struct Mixer {
     tally: [(u32, u32); MAX_BUSES],
     streams: u32,
     /// The commands that the [`MixerControl`] sends.
-    commands: spsc::Receiver<AudioCommand>,
+    commands: spsc::Receiver<Queued>,
     /// The voices that are finished, and the buses and effects that were removed.
     /// The mixer sends them back to the [`MixerControl`].
     retired: spsc::Sender<Retired>,
@@ -928,17 +931,18 @@ struct Instance {
 /// The half of the mixer that every thread except the audio thread talks to.
 /// This half sends commands to the mixer, and knows which voices are still playing.
 pub struct MixerControl {
-    commands: spsc::Sender<AudioCommand>,
+    commands: spsc::Sender<Queued>,
     /// The commands that the queue had no room for, oldest first.
     /// The control sends these commands, in order, as soon as the queue has room.
-    backlog: VecDeque<AudioCommand>,
+    backlog: VecDeque<Queued>,
     /// The things that the mixer has finished with, which are dropped here.
     retired: spsc::Receiver<Retired>,
     /// The voices that came back, for the program to ask for (see `crate::ended`).
     ended: Ended,
     /// The voices that were started and have not yet come back.
     /// These voices are playing, are about to play, or are fading out after a `Stop`.
-    live: HashSet<VoiceId>,
+    /// Each voice comes with what tells how far the voice has come (see `crate::progress`).
+    live: HashMap<VoiceId, Following>,
     /// The bus graph, in the state that the commands sent until now have made.
     buses: BusTable,
     /// The effects on those buses.
@@ -980,9 +984,16 @@ impl MixerControl {
         if self.detached {
             return;
         }
-        if let Some(id) = command.started_voice() {
-            self.live.insert(id);
-        }
+        let started = match &command {
+            AudioCommand::Play { id, clip, .. } => Some((*id, Following::clip(clip))),
+            AudioCommand::PlayStream { id, reader, .. } => Some((*id, Following::stream(reader))),
+            _ => None,
+        };
+        let playhead = started.map(|(id, following)| {
+            let playhead = following.playhead();
+            self.live.insert(id, following);
+            playhead
+        });
         // A voice for a bus that no longer exists plays into the master.
         if let AudioCommand::Play { bus, .. } | AudioCommand::PlayStream { bus, .. } = &mut command
         {
@@ -1000,7 +1011,7 @@ impl MixerControl {
             }
         }
 
-        let supersedes = |kept: &AudioCommand| match (&command, kept) {
+        let supersedes = |kept: &Queued| match (&command, &kept.command) {
             (AudioCommand::SetListener(_), AudioCommand::SetListener(_))
             | (AudioCommand::SetSpeedOfSound(_), AudioCommand::SetSpeedOfSound(_))
             | (AudioCommand::SetAttenuation(_), AudioCommand::SetAttenuation(_))
@@ -1041,11 +1052,13 @@ impl MixerControl {
         let recent = self
             .backlog
             .iter()
-            .rposition(AudioCommand::reuses_slots)
+            .rposition(|kept| kept.command.reuses_slots())
             .map_or(0, |index| index + 1);
-        match self.backlog.iter().skip(recent).position(supersedes) {
-            Some(index) => self.backlog[recent + index] = command,
-            None => self.backlog.push_back(command),
+        let superseded = self.backlog.iter().skip(recent).position(supersedes);
+        let queued = Queued { command, playhead };
+        match superseded {
+            Some(index) => self.backlog[recent + index] = queued,
+            None => self.backlog.push_back(queued),
         }
         while let Some(command) = self.backlog.pop_front() {
             if let Err(command) = self.commands.push(command) {
@@ -1778,7 +1791,13 @@ impl MixerControl {
     /// A voice is finished when the voice played to its end, or when a `Stop` reached the mixer and the voice has faded out.
     pub fn has_voice(&mut self, id: VoiceId) -> bool {
         self.collect();
-        self.live.contains(&id)
+        self.live.contains_key(&id)
+    }
+
+    /// How far voice `id` has come through its sound, if the voice is playing or about to play.
+    pub fn voice_progress(&mut self, id: VoiceId) -> Option<VoiceProgress> {
+        self.collect();
+        self.live.get(&id).map(Following::progress)
     }
 
     /// Writes down that `voice` will never play, because the control has nothing to send to the mixer for it.
@@ -2347,7 +2366,7 @@ impl Mixer {
             backlog: VecDeque::new(),
             retired: retired_receiver,
             ended: Ended::default(),
-            live: HashSet::new(),
+            live: HashMap::new(),
             buses: BusTable::new(),
             effects: EffectTable::new(),
             clips: ClipLimits::new(),
@@ -2375,9 +2394,9 @@ impl Mixer {
             let way_back = self.retired.room() > 0;
             let voices_full = self.voices.len() >= MAX_VOICES;
             let buses = &self.buses;
-            let Some(command) = self.commands.pop_if(|command| {
+            let Some(Queued { command, playhead }) = self.commands.pop_if(|queued| {
                 way_back
-                    || match command {
+                    || match &queued.command {
                         AudioCommand::Play { .. } | AudioCommand::PlayStream { .. } => !voices_full,
                         AudioCommand::CreateBus { slot, .. } => buses.is_free(*slot),
                         AudioCommand::RemoveBus(_)
@@ -2388,11 +2407,11 @@ impl Mixer {
             }) else {
                 break;
             };
-            self.apply(command);
+            self.apply(command, playhead);
         }
     }
 
-    fn apply(&mut self, command: AudioCommand) {
+    fn apply(&mut self, command: AudioCommand, shared_playhead: Option<SharedPlayhead>) {
         match command {
             AudioCommand::Play {
                 id,
@@ -2423,7 +2442,9 @@ impl Mixer {
                     obstruction,
                     send,
                 };
-                self.start(Voice::new(id, Source::Clip { clip, looping }, start));
+                let mut voice = Voice::new(id, Source::Clip { clip, looping }, start);
+                voice.shared_playhead = shared_playhead;
+                self.start(voice);
             }
             AudioCommand::PlayStream {
                 id,
@@ -2453,7 +2474,9 @@ impl Mixer {
                     obstruction,
                     send,
                 };
-                self.start(Voice::new(id, Source::Stream(reader), start));
+                let mut voice = Voice::new(id, Source::Stream(reader), start);
+                voice.shared_playhead = shared_playhead;
+                self.start(voice);
             }
             AudioCommand::FadeOut(id, seconds) => {
                 // On a bus that is held, time does not pass, so a fade would only start when the bus goes on.
@@ -2737,6 +2760,11 @@ impl Mixer {
             mixed = self.mix_block(block, channels, device_sample_rate);
         }
         self.heard.store(mixed, Ordering::Relaxed);
+        for voice in &self.voices {
+            if let Some(shared) = &voice.shared_playhead {
+                shared.write(voice.playhead);
+            }
+        }
         self.retire_finished();
 
         // The device gets numbers in range, whatever was mixed.
@@ -5634,7 +5662,11 @@ mod tests {
                     obstruction: 0.0,
                     send: None,
                 };
-                assert!(mixer.control.commands.push(command).is_ok());
+                let queued = Queued {
+                    command,
+                    playhead: None,
+                };
+                assert!(mixer.control.commands.push(queued).is_ok());
                 left -= 1;
             }
             mix_left(&mut mixer, 8, 48_000);
@@ -6302,7 +6334,11 @@ mod tests {
                     obstruction: 0.0,
                     send: None,
                 };
-                assert!(mixer.control.commands.push(command).is_ok());
+                let queued = Queued {
+                    command,
+                    playhead: None,
+                };
+                assert!(mixer.control.commands.push(queued).is_ok());
                 left -= 1;
             }
             mix_left(&mut mixer, 8, 48_000);
@@ -6310,7 +6346,11 @@ mod tests {
         for id in [effect, times] {
             let bus = mixer.control.effects.remove(id).unwrap();
             let command = AudioCommand::RemoveEffect { bus, id };
-            assert!(mixer.control.commands.push(command).is_ok());
+            let queued = Queued {
+                command,
+                playhead: None,
+            };
+            assert!(mixer.control.commands.push(queued).is_ok());
         }
 
         // There is no place to send the two effects, so both effects stay and continue to run.

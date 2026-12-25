@@ -66,7 +66,7 @@
 //! The game only says what happened.
 //! An [`Event`] says what sound this makes, with its variations (`event.rs`; see [`AudioEngine::post_event`]).
 //! An [`Event`] can also be music, and the sound of the music is then decoded while it plays ([`StreamSound`]).
-//! The engine tells the game which sounds have ended, and why ([`AudioEngine::ended_voices`]).
+//! The engine tells the game which sounds have ended, and why ([`AudioEngine::ended_voices`]), and how far each sound has come ([`AudioEngine::voice_progress`]).
 //! A game also does not need to say how loud or how muffled the sounds must be.
 //! The game only gives the current value of a few numbers, for example a speed or a depth.
 //! Curves turn these numbers into gains and effect settings (`parameter.rs`; see [`AudioEngine::bind`]).
@@ -115,6 +115,7 @@ mod output;
 mod parameter;
 mod prepared;
 mod profile;
+mod progress;
 mod reader;
 mod remote;
 mod resample;
@@ -159,6 +160,7 @@ pub use ogg::packets as parse_ogg_packets;
 pub use parameter::{BindingId, Curve, ParameterError, ParameterId, Setting, Target};
 use prepared::PreparedClips;
 pub use profile::{BusProfile, EffectProfile, EventProfile, ParameterProfile, Profile};
+pub use progress::VoiceProgress;
 pub use remote::{DEFAULT_PROFILE_ADDRESS, MAX_TUNED_GAIN, ProfileClient, Tuner};
 pub use space::{Direction, Position, Velocity};
 pub use spatial::{
@@ -427,6 +429,29 @@ impl AudioEngine {
     /// To learn this without asking for each voice, see [`AudioEngine::ended_voices`].
     pub fn is_voice_active(&self, id: VoiceId) -> bool {
         self.control().has_voice(id)
+    }
+
+    /// Returns how far the voice `id` has come through its sound, and how long the sound is, in seconds (see [`VoiceProgress`]).
+    /// Returns `None` for a voice that has ended, or that never played.
+    ///
+    /// ```
+    /// use arioso::{AudioEngine, Clip, VoicePosition};
+    /// use std::sync::Arc;
+    ///
+    /// let engine = AudioEngine::offline(48_000);
+    /// let clip = Clip { samples: vec![0.0; 48_000], sample_rate: 48_000, channels: 1 };
+    /// let voice = engine.play_one_shot(Arc::new(clip), VoicePosition::Fixed, 1.0);
+    /// // A quarter of a second, in stereo.
+    /// engine.render(&mut vec![0.0; 2 * 12_000]);
+    /// let progress = engine.voice_progress(voice).unwrap();
+    /// assert_eq!((progress.position, progress.length), (0.25, Some(1.0)));
+    /// ```
+    ///
+    /// The position is the place that the engine had mixed at the end of its last buffer.
+    /// So it goes forward in steps of one buffer, a few milliseconds each, and it is a little ahead of what the listener hears, by the time that the device takes to play what it was given.
+    /// A program that draws the position more often than this can add the time that passed since the position last changed.
+    pub fn voice_progress(&self, id: VoiceId) -> Option<VoiceProgress> {
+        self.control().voice_progress(id)
     }
 
     /// Returns the voices that have ended since the last call, oldest first.
@@ -2716,6 +2741,201 @@ mod tests {
             }))
         });
         (sound, opened)
+    }
+
+    /// A [`FrameSource`] whose sample number `n` is `n / 262144`, so that a sample says where in the sound it was.
+    struct Ramp {
+        frames: u32,
+        next: u32,
+        sample_rate: u32,
+        says_its_length: bool,
+    }
+
+    impl Ramp {
+        fn of(frames: u32, sample_rate: u32) -> Self {
+            Self {
+                frames,
+                next: 0,
+                sample_rate,
+                says_its_length: false,
+            }
+        }
+    }
+
+    impl FrameSource for Ramp {
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+        fn channels(&self) -> u16 {
+            2
+        }
+        fn next_frames(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
+            let end = (self.next + 100).min(self.frames);
+            let run: Vec<f32> = (self.next..end)
+                .flat_map(|n| [n as f32 / 262_144.0; 2])
+                .collect();
+            self.next = end;
+            Ok(Some(run).filter(|run| !run.is_empty()))
+        }
+        fn rewind(&mut self) {
+            self.next = 0;
+        }
+        fn frame_count(&self) -> Option<u64> {
+            self.says_its_length.then_some(u64::from(self.frames))
+        }
+    }
+
+    /// Mixes one buffer of an engine at 48 000 Hz that plays one ramp and nothing else.
+    /// Returns the last sample that was heard, as the number of its frame in the ramp.
+    fn last_frame(engine: &AudioEngine) -> Option<f64> {
+        let out = mix_left(engine, 256, 48_000);
+        let last = out.iter().rev().find(|&&sample| sample != 0.0)?;
+        Some(f64::from(*last) * 262_144.0)
+    }
+
+    #[test]
+    fn a_voice_says_how_far_it_has_come_through_a_clip() {
+        let engine = AudioEngine::offline(48_000);
+        // One second.
+        let clip = Arc::new(Clip {
+            samples: vec![0.5; 48_000],
+            sample_rate: 48_000,
+            channels: 1,
+        });
+        let mix = |frames: usize| engine.render(&mut vec![0.0; 2 * frames]);
+        let at = |voice| engine.voice_progress(voice).unwrap().position;
+        let world = engine.create_bus(BusId::MASTER).unwrap();
+        let fixed = VoicePosition::Fixed;
+        let voice = engine.play_one_shot_on(world, clip.clone(), fixed, 1.0);
+        let unheard = engine.play_one_shot_on(world, clip.clone(), fixed, 0.0);
+        let fast = engine.play_clip_with(
+            clip.clone(),
+            Playback {
+                bus: world,
+                pitch: 2.0,
+                looping: true,
+                ..Playback::default()
+            },
+        );
+        // Before the first buffer, the voice is at its start, and its length is known.
+        let start = VoiceProgress {
+            position: 0.0,
+            length: Some(1.0),
+        };
+        assert_eq!(engine.voice_progress(voice), Some(start));
+        mix(12_000);
+        assert_eq!((at(voice), at(unheard), at(fast)), (0.25, 0.25, 0.5));
+        // On pause, the voices stay where they are.
+        engine.set_bus_paused(world, true);
+        mix(480);
+        let held = at(voice);
+        assert!((0.25..0.27).contains(&held), "{held}");
+        mix(12_000);
+        assert_eq!(at(voice), held);
+        engine.set_bus_paused(world, false);
+        mix(12_000);
+        assert!((at(voice) - held - 0.25).abs() < 0.01);
+        // The loop went back to its start: 1.0 seconds of it were played, and a little more.
+        assert!(at(fast) < 0.1, "{}", at(fast));
+        assert_eq!(engine.voice_progress(fast).unwrap().length, Some(1.0));
+        // After its end, a voice has no progress any more, and a voice that never was has none either.
+        mix(48_000);
+        assert_eq!(engine.voice_progress(voice), None);
+        assert_eq!(engine.voice_progress(VoiceId::new()), None);
+        let deaf = AudioEngine::without_output();
+        let voice = deaf.play_one_shot(clip, fixed, 1.0);
+        assert_eq!(deaf.voice_progress(voice), None);
+
+        // A clip that the engine converts to its own rate is still told in seconds of the recording.
+        let clip = Arc::new(Clip {
+            samples: vec![0.5; 22_050],
+            sample_rate: 22_050,
+            channels: 1,
+        });
+        let voice = engine.play_one_shot(clip, fixed, 1.0);
+        mix(12_000);
+        let progress = engine.voice_progress(voice).unwrap();
+        assert!((progress.position - 0.25).abs() < 1e-9, "{progress:?}");
+        assert!(
+            (progress.length.unwrap() - 1.0).abs() < 1e-3,
+            "{progress:?}"
+        );
+    }
+
+    #[test]
+    fn a_stream_that_loops_says_where_it_is_in_its_lap() {
+        let engine = AudioEngine::with_device_at(48_000);
+        // The lap is not a whole number of buffers, and not a whole number of runs of the source.
+        let lap = 7_321;
+        let voice = engine.play_stream(Ramp::of(lap, 48_000), VoicePosition::Fixed, true, 1.0);
+        let (mut laps, mut before) = (0, 0.0);
+        mix_until_ramp(&engine, |frame| {
+            let progress = engine.voice_progress(voice).unwrap();
+            // The playhead is on the frame after the last frame that was heard.
+            let expected = (frame + 1.0) % f64::from(lap);
+            let position = progress.position * 48_000.0;
+            assert!(
+                (position - expected).abs() < 1e-3,
+                "{position}, not {expected}"
+            );
+            laps += u32::from(position < before);
+            before = position;
+            let length = progress.length.map(|length| (length * 48_000.0).round());
+            assert!(laps == 0 || length == Some(f64::from(lap)), "{length:?}");
+            laps == 5
+        });
+    }
+
+    /// Mixes until `done` returns true for the last frame of a buffer in which something was heard (see [`last_frame`]).
+    fn mix_until_ramp(engine: &AudioEngine, mut done: impl FnMut(f64) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !last_frame(engine).is_some_and(&mut done) {
+            assert!(std::time::Instant::now() < deadline, "never came");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn the_length_of_a_stream_is_what_its_source_says_or_what_was_decoded() {
+        let engine = AudioEngine::with_device_at(48_000);
+        // Three seconds, which is more than the feeder decodes ahead.
+        let play = |ramp| engine.play_stream(ramp, VoicePosition::Fixed, false, 1.0);
+        let voice = play(Ramp {
+            says_its_length: true,
+            ..Ramp::of(3 * 22_050, 22_050)
+        });
+        let progress = engine.voice_progress(voice).unwrap();
+        assert_eq!((progress.position, progress.length), (0.0, Some(3.0)));
+        engine.stop(voice);
+        mix_until(&engine, |_| !engine.is_voice_active(voice));
+
+        // The other source does not say it, so the length is known when the feeder has come to the end.
+        let voice = play(Ramp::of(3 * 48_000, 48_000));
+        assert_eq!(engine.voice_progress(voice).unwrap().length, None);
+        let mut learned_at = None;
+        mix_until_ramp(&engine, |frame| {
+            let progress = engine.voice_progress(voice).unwrap();
+            assert!((progress.position * 48_000.0 - frame - 1.0).abs() < 0.1);
+            if progress.length.is_some() {
+                assert_eq!(progress.length, Some(3.0));
+                learned_at.get_or_insert(progress.position);
+            }
+            progress.position > 2.9
+        });
+        // The feeder is about one second ahead of what is heard.
+        let learned_at = learned_at.expect("the length is known before the end");
+        assert!(learned_at > 1.5, "{learned_at}");
+
+        // An Ogg Vorbis file says its length, and it is the length of the clip that the same file gives.
+        let file = include_bytes!("../tests/fixtures/stereo_22k_libvorbis_q4.ogg");
+        let clip = parse_ogg_vorbis(file).unwrap();
+        let stream = open_ogg_vorbis(file).unwrap();
+        assert_eq!(stream.frame_count(), Some(clip.frame_count() as u64));
+        // An event that plays this file knows it too, before anything is decoded.
+        let event = engine.create_event(Event::new([StreamSound::from(stream)]));
+        let voice = engine.post_event(event, VoicePosition::Fixed);
+        let length = engine.voice_progress(voice).unwrap().length;
+        assert_eq!(length, Some(clip.frame_count() as f64 / 22_050.0));
     }
 
     #[test]

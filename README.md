@@ -39,6 +39,8 @@ The other systems that `cpal` reaches should work, but the crate was not tested 
 - **Ends of sounds**: the engine tells the game which sounds have ended since the last time it asked, and why.
   A sound can have played to its end, or it was stopped, or it was cut off for a sound that matters more, or it never played.
   So a game can say one line of a dialogue after another.
+- **Progress of a sound**: the engine says how far a sound has come and how long it is, for subtitles, lips or the bar of a music player.
+  This also works for music that is decoded while it plays, and for music that loops.
 - **Buses**: the engine mixes sounds through a graph of sub-mixes ("music", "effects", ...).
   Each sub-mix is a bus and has its own gain.
   The buses are nested down to a master bus, and there are sends between buses.
