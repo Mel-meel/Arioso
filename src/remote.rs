@@ -10,6 +10,8 @@
 //! First comes a greeting, then one profile after another.
 //! Each profile is a line of totals, then one line for each bus, each event and each parameter.
 //! After the line of a bus comes one line for each effect of that bus.
+//! The line of a bus has one word for the state of the bus, with one letter for each thing that is true of the bus.
+//! A client reads past a letter that it does not know, so an engine can say more of a bus later without a new version of these lines.
 //! A client treats what it reads as something that a stranger could have sent.
 //! A line that is too long, a count that is too high, or a number that is not a number is an error.
 //! The client does not try to make room for such data.
@@ -17,7 +19,7 @@
 //! An engine that serves its profile only writes: the engine does not read anything that is sent to it.
 //! An engine that was also asked to take tuning (see [`AudioEngine::serve_tuning`](crate::AudioEngine::serve_tuning)) reads lines too.
 //! The engine reads these lines from a client that has first asked to tune (see [`Tuner`]).
-//! These lines can set the gain of a bus, whether an effect is on, what an effect is set to, and the value of a parameter, and nothing else.
+//! These lines can set the gain of a bus, whether a bus is on pause, whether an effect is on, what an effect is set to, and the value of a parameter, and nothing else.
 //! To such a client, the engine says, before each profile, what each effect is set to.
 //! The engine also treats what it reads as something that a stranger could have sent.
 //! The engine reads a limited number of bytes at a time and no more.
@@ -48,7 +50,25 @@ pub const DEFAULT_PROFILE_ADDRESS: &str = "127.0.0.1:7979";
 
 /// The first thing that each side says.
 /// It says what this is, and which version of it.
-const GREETING: &str = "arioso-profile 1";
+const GREETING: &str = "arioso-profile 2";
+
+/// What an engine of version 0.0.3 or earlier says first.
+/// A client still reads the profiles of such an engine.
+const FIRST_GREETING: &str = "arioso-profile 1";
+
+/// The two forms that the lines of a profile have had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// The first form, in which the line of a bus does not say the state of the bus.
+    First,
+    /// The form that is written now.
+    Current,
+}
+
+/// The letters of the word that says the state of a bus, and the word for a bus of which none of this is true.
+const PAUSED: char = 'p';
+const WAITS: char = 'w';
+const NO_STATE: &str = "-";
 
 /// How often a profile is sent.
 /// So the loudest level of each bus and the worst buffer are those of a quarter of a second.
@@ -133,6 +153,20 @@ fn name_field(name: &Option<String>) -> String {
     }
 }
 
+/// Returns the word that says the state of `bus`.
+fn state_field(bus: &BusProfile) -> String {
+    let said = [(bus.paused, PAUSED), (bus.waits, WAITS)];
+    let letters: String = said
+        .into_iter()
+        .filter_map(|(is, letter)| is.then_some(letter))
+        .collect();
+    if letters.is_empty() {
+        NO_STATE.to_owned()
+    } else {
+        letters
+    }
+}
+
 /// Returns `profile` in the form of the lines that are sent.
 pub(crate) fn encode(profile: &Profile) -> String {
     let mut out = String::new();
@@ -161,7 +195,7 @@ pub(crate) fn encode(profile: &Profile) -> String {
         };
         let _ = writeln!(
             out,
-            "bus {} {} {output} {} {} {} {} {} {} {}",
+            "bus {} {} {output} {} {} {} {} {} {} {} {}",
             bus.id.slot(),
             bus.id.generation(),
             bus.gain,
@@ -170,6 +204,7 @@ pub(crate) fn encode(profile: &Profile) -> String {
             bus.heard,
             bus.peak.0,
             bus.peak.1,
+            state_field(bus),
             name_field(&bus.name)
         );
         for effect in &bus.effects {
@@ -247,6 +282,19 @@ impl<'a> Fields<'a> {
                 .ok_or_else(|| not_a_profile("a name that is not one")),
             _ => Err(not_a_profile("neither a name nor the lack of one")),
         }
+    }
+
+    /// The state of a bus: whether the bus is on pause, and whether the bus waits.
+    /// A letter that stands for something else is left out, because a later engine can say more than this client knows.
+    fn state(&mut self) -> io::Result<(bool, bool)> {
+        let word = self.word();
+        if word == NO_STATE {
+            return Ok((false, false));
+        }
+        if word.is_empty() || !word.bytes().all(|letter| letter.is_ascii_lowercase()) {
+            return Err(not_a_profile("a state of a bus that is not one"));
+        }
+        Ok((word.contains(PAUSED), word.contains(WAITS)))
     }
 
     /// The id of a bus, or `-` two times when there is no bus.
@@ -328,6 +376,8 @@ enum Asked {
     ToTune,
     /// The client asks for a bus to be this loud.
     BusGain(BusId, f32),
+    /// The client asks for a bus to be on pause, or to go on.
+    BusPaused(BusId, bool),
     /// The client asks for an effect to be on, or off.
     EffectEnabled(EffectId, bool),
     /// The client asks for a setting of an effect to have this value.
@@ -348,11 +398,16 @@ fn asked(line: &str) -> Option<Asked> {
     let asked = match kind {
         "bus" => {
             let bus = fields.bus().ok()??;
-            if fields.word() != "gain" {
-                return None;
+            match fields.word() {
+                // The gain cannot be louder than the limit for a gain that is set from outside the program.
+                "gain" => Asked::BusGain(bus, finite(&mut fields)?.clamp(0.0, MAX_TUNED_GAIN)),
+                "pause" => match fields.word() {
+                    "on" => Asked::BusPaused(bus, true),
+                    "off" => Asked::BusPaused(bus, false),
+                    _ => return None,
+                },
+                _ => return None,
             }
-            // The gain cannot be louder than the limit for a gain that is set from outside the program.
-            Asked::BusGain(bus, finite(&mut fields)?.clamp(0.0, MAX_TUNED_GAIN))
         }
         "effect" => {
             let effect = EffectId::from_raw(fields.number().ok()?);
@@ -383,9 +438,12 @@ fn asked(line: &str) -> Option<Asked> {
     (fields.rest.is_empty() && !line.ends_with(' ')).then_some(asked)
 }
 
-/// Reads one profile from `lines`.
+/// Reads one profile from `lines`, which are in the form `form`.
 /// Each call of `lines` returns the next line of the profile, without the line break.
-pub(crate) fn decode(mut lines: impl FnMut() -> io::Result<String>) -> io::Result<Profile> {
+pub(crate) fn decode(
+    form: Form,
+    mut lines: impl FnMut() -> io::Result<String>,
+) -> io::Result<Profile> {
     let line = lines()?;
     let mut fields = Fields::of(&line, "profile")?;
     let profiling = match fields.word() {
@@ -431,14 +489,22 @@ pub(crate) fn decode(mut lines: impl FnMut() -> io::Result<String>) -> io::Resul
         if effects > MAX_BUS_EFFECTS {
             return Err(not_a_profile("more effects than a bus has room for"));
         }
+        let (voices, heard) = (fields.number()?, fields.number()?);
+        let peak = (fields.number()?, fields.number()?);
+        let (paused, waits) = match form {
+            Form::First => (false, false),
+            Form::Current => fields.state()?,
+        };
         let mut bus = BusProfile {
             id,
             output,
             gain,
             effects: Vec::with_capacity(effects),
-            voices: fields.number()?,
-            heard: fields.number()?,
-            peak: (fields.number()?, fields.number()?),
+            voices,
+            heard,
+            peak,
+            paused,
+            waits,
             name: fields.name()?,
         };
         // The effects of the bus follow the line of the bus, each effect on its own line.
@@ -529,6 +595,8 @@ pub(crate) fn read_line(input: &mut impl BufRead) -> io::Result<String> {
 /// These values are the values of that quarter of a second.
 pub struct ProfileClient {
     reader: BufReader<TcpStream>,
+    /// The form of the profiles that this engine sends.
+    form: Form,
     /// Whether the engine has said that it takes tuning from this client.
     tunes: bool,
     /// The value of each setting of each effect, at the time of the last profile read.
@@ -544,14 +612,19 @@ impl ProfileClient {
         let stream = TcpStream::connect(address)?;
         let mut client = Self {
             reader: BufReader::new(stream),
+            form: Form::Current,
             tunes: false,
             settings: HashMap::new(),
         };
-        if client.line()? != GREETING {
-            return Err(not_a_profile(
-                "what answers is not an engine of this version",
-            ));
-        }
+        client.form = match client.line()?.as_str() {
+            GREETING => Form::Current,
+            FIRST_GREETING => Form::First,
+            _ => {
+                return Err(not_a_profile(
+                    "what answers is not an engine of a version that this client knows",
+                ));
+            }
+        };
         Ok(client)
     }
 
@@ -579,7 +652,7 @@ impl ProfileClient {
             first = self.line()?;
         }
         let mut first = Some(first);
-        let profile = decode(|| first.take().map_or_else(|| self.line(), Ok))?;
+        let profile = decode(self.form, || first.take().map_or_else(|| self.line(), Ok))?;
         self.settings = settings;
         Ok(profile)
     }
@@ -616,7 +689,7 @@ impl ProfileClient {
 }
 
 /// Changes things in an engine from outside the program that the engine runs in, while the game plays.
-/// These things are: the gain of a bus, whether an effect is on, the settings of an effect, and the value of a parameter.
+/// These things are: the gain of a bus, whether a bus is on pause, whether an effect is on, the settings of an effect, and the value of a parameter.
 /// The program gets a tuner from a [`ProfileClient`].
 /// The profiles of this client say what can be changed, and show the result of each change.
 /// The tuner can be moved to another thread than the thread that reads the profiles.
@@ -652,6 +725,22 @@ impl Tuner {
     pub fn set_bus_gain(&mut self, bus: BusId, gain: f32) -> io::Result<()> {
         self.ask(format!(
             "bus {} {} gain {gain}\n",
+            bus.slot(),
+            bus.generation()
+        ))
+    }
+
+    /// Puts a bus on pause, or lets the bus go on (see [`AudioEngine::set_bus_paused`](crate::AudioEngine::set_bus_paused)).
+    /// The next profiles say which buses are on pause, and which buses wait (see [`BusProfile`]).
+    ///
+    /// The engine does not keep who put a bus on pause.
+    /// So the last request counts, whether it comes from the game or from a tuner, and a bus stays on pause after the tuner is gone.
+    ///
+    /// An engine of version 0.0.3 or earlier does not know this request, and does nothing.
+    pub fn set_bus_paused(&mut self, bus: BusId, paused: bool) -> io::Result<()> {
+        let to = if paused { "on" } else { "off" };
+        self.ask(format!(
+            "bus {} {} pause {to}\n",
             bus.slot(),
             bus.generation()
         ))
@@ -822,6 +911,7 @@ impl Client {
                 let mut control = control.lock().unwrap_or_else(PoisonError::into_inner);
                 match line {
                     Asked::BusGain(bus, gain) => control.set_bus_gain(bus, gain),
+                    Asked::BusPaused(bus, paused) => control.set_bus_paused(bus, paused),
                     Asked::EffectEnabled(effect, enabled) => {
                         // If the effect is gone, there is nothing to turn on or off.
                         let _ = control.set_effect_enabled(effect, enabled);
@@ -931,6 +1021,9 @@ mod tests {
             voices: 100 + slot as usize,
             heard: slot as usize + 3,
             peak: (0.25 * slot as f32, f32::INFINITY),
+            // Each of the four states that a bus can be in, over the slots 0, 1, 2 and 63.
+            paused: slot == 1 || slot == 63,
+            waits: slot == 2 || slot == 63,
         };
         let master = BusId::MASTER;
         Profile {
@@ -981,10 +1074,14 @@ mod tests {
         }
     }
 
-    /// Returns the result of decoding `text`.
+    /// Returns the result of decoding `text`, which is in the first form.
     fn decoded(text: &str) -> io::Result<Profile> {
+        decoded_as(Form::First, text)
+    }
+
+    fn decoded_as(form: Form, text: &str) -> io::Result<Profile> {
         let mut lines = text.split('\n').map(str::to_owned);
-        decode(|| {
+        decode(form, || {
             lines
                 .next()
                 .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
@@ -1022,7 +1119,7 @@ mod tests {
         // Four buses, with zero, one, three and two effects.
         assert_eq!(lines.lines().count(), 1 + 4 + 6 + 2 + 2);
         assert!(lines.ends_with('\n'));
-        assert_eq!(decoded(&lines).unwrap(), sent);
+        assert_eq!(decoded_as(Form::Current, &lines).unwrap(), sent);
         // An empty profile: no sample rate yet, nothing measured, and no bus except the master.
         let bare = Profile {
             profiling: false,
@@ -1032,12 +1129,12 @@ mod tests {
             parameters: Vec::new(),
             ..profile()
         };
-        assert_eq!(decoded(&encode(&bare)).unwrap(), bare);
+        assert_eq!(decoded_as(Form::Current, &encode(&bare)).unwrap(), bare);
         // The profiles come one after another, and each profile is read from the place where the previous profile ended.
         let both = encode(&sent) + &encode(&bare);
         let mut lines = both.split('\n').map(str::to_owned);
         let mut next = || {
-            decode(|| {
+            decode(Form::Current, || {
                 lines
                     .next()
                     .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
@@ -1180,6 +1277,102 @@ mod tests {
     }
 
     #[test]
+    fn a_bus_says_its_state_in_one_word_that_can_say_more_later() {
+        let bus = |state: &str| {
+            let text = format!(
+                "profile 1 48000 512 9 0.5 0.75 3 2 1 0 1 0 0\nbus 0 0 - - 1 0 3 2 0.5 0.25{state} 1 a b\n"
+            );
+            decoded_as(Form::Current, &text)
+        };
+        for (word, state) in [
+            (" -", (false, false)),
+            (" p", (true, false)),
+            (" w", (false, true)),
+            (" pw", (true, true)),
+            (" wp", (true, true)),
+            // Letters that this version does not know: a later engine says something more.
+            (" m", (false, false)),
+            (" mpsw", (true, true)),
+        ] {
+            let read = bus(word).unwrap().buses.remove(0);
+            assert_eq!((read.paused, read.waits), state, "{word:?}");
+            assert_eq!(read.name.as_deref(), Some("a b"));
+        }
+        // The word is not there, or it is not a word of letters.
+        for wrong in ["", " ", " P", " 0", " --", " -p", " p-", " p1", " \u{e9}"] {
+            let error = bus(wrong).expect_err(wrong);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{wrong:?}");
+        }
+        // The first form has no such word.
+        let old =
+            "profile 1 48000 512 9 0.5 0.75 3 2 1 0 1 0 0\nbus 0 0 - - 1 0 3 2 0.5 0.25 1 pw\n";
+        let read = decoded(old).unwrap().buses.remove(0);
+        assert_eq!((read.paused, read.waits), (false, false));
+        assert_eq!(read.name.as_deref(), Some("pw"));
+        assert!(decoded_as(Form::Current, old).is_err());
+    }
+
+    #[test]
+    fn a_client_still_reads_an_engine_that_speaks_the_first_form() {
+        let sent = b"arioso-profile 1\nprofile 1 48000 512 9 0.5 0.75 3 2 1 0 1 0 0\nbus 0 0 - - 1 0 3 2 0.5 0.25 1 world\n";
+        let mut client = connected_to(sent).unwrap();
+        let read = client.read().unwrap().buses.remove(0);
+        assert_eq!(read.name.as_deref(), Some("world"));
+        assert_eq!((read.paused, read.waits), (false, false));
+        // An engine is held to the form that it announced.
+        let mixed = String::from_utf8(sent.to_vec())
+            .unwrap()
+            .replace("arioso-profile 1", GREETING);
+        let mut client = connected_to(mixed.as_bytes()).unwrap();
+        assert_eq!(
+            client.read().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn a_client_that_tunes_puts_a_bus_on_pause_and_sees_which_buses_wait() {
+        let (engine, world, ..) = engine_to_tune();
+        let steps = engine.create_bus(world).unwrap();
+        let address = engine.serve_tuning("127.0.0.1:0").unwrap();
+        let mut client = ProfileClient::connect(address).unwrap();
+        let mut tuner = client.tuner().unwrap();
+        // Reads profiles until the master, world and steps are in these states: on pause, and waiting.
+        let mut until_held = |what: &str, states: [(bool, bool); 3]| {
+            until(what, || {
+                let profile = client.read().unwrap();
+                let state = |id| {
+                    let bus = profile.buses.iter().find(|bus| bus.id == id).unwrap();
+                    (bus.paused, bus.waits)
+                };
+                [BusId::MASTER, world, steps].map(state) == states
+            });
+        };
+        let (goes_on, held, waits) = ((false, false), (true, true), (false, true));
+        until_held("nothing on pause", [goes_on; 3]);
+        tuner.set_bus_paused(world, true).unwrap();
+        until_held("world on pause", [goes_on, held, waits]);
+        assert!(engine.is_bus_paused(world) && !engine.is_bus_paused(steps));
+        tuner.set_bus_paused(BusId::MASTER, true).unwrap();
+        tuner.set_bus_paused(world, false).unwrap();
+        until_held("the master on pause", [held, waits, waits]);
+        // What the game does counts in the same way, and it can end a pause that came from outside.
+        engine.set_bus_paused(BusId::MASTER, false);
+        until_held("nothing on pause again", [goes_on; 3]);
+        // A bus that does not exist is not put on pause.
+        let gone = BusId::from_parts(9, 9);
+        tuner.set_bus_paused(gone, true).unwrap();
+        tuner.set_bus_paused(steps, true).unwrap();
+        until_held("steps on pause", [goes_on, goes_on, held]);
+        assert!(!engine.is_bus_paused(gone));
+        // The pause stays after the tuner and its client are gone.
+        drop(tuner);
+        drop(client);
+        thread::sleep(3 * POLL);
+        assert!(engine.is_bus_paused(steps));
+    }
+
+    #[test]
     fn damaged_lines_are_an_error_or_a_profile_never_a_panic() {
         // The lines of a profile, changed at each place in turn.
         // At each place, one character is removed, doubled, or replaced by a character that has a meaning.
@@ -1194,7 +1387,7 @@ mod tests {
                 format!("{}{c}{}", &text[..after], &text[after..]),
                 format!("{}{replacement}{}", &text[..at], &text[after..]),
             ] {
-                match decoded(&damaged) {
+                match decoded_as(Form::Current, &damaged) {
                     Ok(_) => profiles += 1,
                     Err(_) => errors += 1,
                 }
@@ -1236,7 +1429,7 @@ mod tests {
             kind(b"220 mail.example.org ESMTP\r\n"),
             io::ErrorKind::InvalidData
         );
-        assert_eq!(kind(b"arioso-profile 2\n"), io::ErrorKind::InvalidData);
+        assert_eq!(kind(b"arioso-profile 3\n"), io::ErrorKind::InvalidData);
         assert_eq!(kind(b"arioso-profile 1\r\n"), io::ErrorKind::InvalidData);
         // A line that never ends: the client reads no more than the longest line that is allowed.
         let endless = vec![b'a'; 4 * MAX_LINE];
@@ -1620,6 +1813,8 @@ mod tests {
             ("bus 3 7 gain 0.25", Asked::BusGain(bus, 0.25)),
             ("bus 3 7 gain 0", Asked::BusGain(bus, 0.0)),
             ("bus 0 0 gain 1e0", Asked::BusGain(BusId::MASTER, 1.0)),
+            ("bus 3 7 pause on", Asked::BusPaused(bus, true)),
+            ("bus 0 0 pause off", Asked::BusPaused(BusId::MASTER, false)),
             // The gain is not higher than the highest gain that can be set from outside, and not lower than silence.
             ("bus 3 7 gain 4", Asked::BusGain(bus, 4.0)),
             ("bus 3 7 gain 4.5", Asked::BusGain(bus, MAX_TUNED_GAIN)),
@@ -1680,6 +1875,13 @@ mod tests {
             "bus 3 7 gain 0.5 ",
             "bus 3 7 gain 0.5 0.5",
             "bus 3 7 loud 0.5",
+            "bus 3 7 pause",
+            "bus 3 7 pause 1",
+            "bus 3 7 pause On",
+            "bus 3 7 pause on ",
+            "bus 3 7 pause on now",
+            "bus 64 0 pause on",
+            "bus - - pause on",
             "bus 3 gain 0.5",
             "bus - - gain 0.5",
             "bus 64 0 gain 0.5",

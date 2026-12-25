@@ -97,7 +97,7 @@ The other systems that `cpal` reaches should work, but the crate was not tested 
 - **Profiling**: when the program asks for it, the engine measures itself and prints the result as a table.
   The engine measures the time that the audio thread takes and how much of this time goes to each effect, the number of voices that exist and the number of voices that are heard, and how loud the output of each bus is.
   When the program asks for it, the engine also serves this information to the `arioso-profile` tool, which watches a game from outside while the game runs.
-- **Tuning a game as it runs**: when the program asks for it, and only then, the engine accepts some values from outside the program: the gain of a bus, whether an effect is on, the settings of an effect, and the value of a parameter (`serve_tuning`, and a `Tuner` at the other end: `arioso-studio` has one).
+- **Tuning a game as it runs**: when the program asks for it, and only then, the engine accepts some values from outside the program: the gain of a bus, whether a bus is on pause, whether an effect is on, the settings of an effect, and the value of a parameter (`serve_tuning`, and a `Tuner` at the other end: `arioso-studio` has one).
   The engine also says what the settings of its effects are.
   Nothing else can be done to the engine in this way.
   The engine treats what it receives as data that a stranger could send.

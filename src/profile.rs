@@ -253,12 +253,14 @@ impl Meters {
 
     /// Makes one bus of a [`Profile`], with what the audio thread has measured for the bus and for `effects`.
     /// `effects` are the effects on the bus, in the order in which they run.
+    /// The last value says whether the bus was put on pause, and whether the bus waits.
     pub fn read_bus(
         &self,
         id: BusId,
         output: Option<BusId>,
         gain: f32,
         effects: Vec<(EffectId, EffectKind, bool)>,
+        (paused, waits): (bool, bool),
     ) -> BusProfile {
         let slot = id.slot() as usize;
         let (voices, heard, peak) = self.take_bus(slot);
@@ -281,6 +283,8 @@ impl Meters {
             voices,
             heard,
             peak,
+            paused,
+            waits,
         }
     }
 }
@@ -355,6 +359,15 @@ pub struct BusProfile {
     /// The level is measured after the effects and the gain of the bus, and 1 is full scale.
     /// On the master, a level of more than 1 is more than the device takes.
     pub peak: (f32, f32),
+    /// Whether the bus itself was put on pause, and has not gone on since (see [`AudioEngine::set_bus_paused`](crate::AudioEngine::set_bus_paused)).
+    pub paused: bool,
+    /// Whether the bus waits.
+    /// A bus waits when it was put on pause itself, and also when a bus that it plays through was put on pause.
+    /// A bus that waits gives no sound, and its voices stay where they are.
+    ///
+    /// An engine of version 0.0.3 or earlier does not say these two things.
+    /// In a profile that comes from such an engine, or from a capture that such an engine is in, both values are `false`.
+    pub waits: bool,
 }
 
 /// One effect of a bus in a [`Profile`].
@@ -474,13 +487,19 @@ impl fmt::Display for Profile {
             let label = format!("{}{}", "  ".repeat(depth), bus_label(bus.id, &bus.name));
             writeln!(
                 f,
-                "{label:<24}{:>6.2}{:>8}{:>7}{:>11}{:>11}{:>9}",
+                "{label:<24}{:>6.2}{:>8}{:>7}{:>11}{:>11}{:>9}{}",
                 bus.gain,
                 bus.voices,
                 bus.heard,
                 decibels(bus.peak.0),
                 decibels(bus.peak.1),
-                bus.effects.len()
+                bus.effects.len(),
+                // A bus that waits is silent, so the line says why.
+                match (bus.paused, bus.waits) {
+                    (true, _) => "  on pause",
+                    (false, true) => "  waits",
+                    (false, false) => "",
+                }
             )?;
             // The effects of the bus come under the bus, in the order in which they run, each with its cost.
             for effect in &bus.effects {
@@ -595,7 +614,7 @@ mod tests {
         meters.bus(0, 5, 3, (0.25, 0.5));
         meters.bus(0, 6, 2, (0.75, -0.125));
         meters.bus(0, 4, 1, (f32::NAN, 0.0));
-        let bus = meters.read_bus(id, None, 0.5, Vec::new());
+        let bus = meters.read_bus(id, None, 0.5, Vec::new(), (false, false));
         // The counts are the last counts that were written.
         // The levels are the highest levels, on each side.
         assert_eq!((bus.voices, bus.heard), (4, 1));
@@ -604,12 +623,17 @@ mod tests {
         assert_eq!((bus.name, bus.effects.len()), (None, 0));
         // After a read, the levels start again.
         // The counts stay what they were.
-        let again = meters.read_bus(id, None, 0.5, Vec::new());
+        let again = meters.read_bus(id, None, 0.5, Vec::new(), (false, false));
         assert_eq!(again.peak, (0.0, 0.0));
         assert_eq!((again.voices, again.heard), (4, 1));
         // Each bus has its own numbers.
         meters.bus(MAX_BUSES - 1, 1, 1, (1.0, 1.0));
-        assert_eq!(meters.read_bus(id, None, 1.0, Vec::new()).peak, (0.0, 0.0));
+        assert_eq!(
+            meters
+                .read_bus(id, None, 1.0, Vec::new(), (false, false))
+                .peak,
+            (0.0, 0.0)
+        );
         assert_eq!(meters.take_bus(MAX_BUSES - 1), (1, 1, (1.0, 1.0)));
         // And a slot that does not exist holds nothing.
         meters.bus(MAX_BUSES, 9, 9, (1.0, 1.0));
@@ -626,7 +650,9 @@ mod tests {
                 .iter()
                 .map(|&id| (id, EffectKind::Reverb, id == reverb))
                 .collect();
-            meters.read_bus(bus, None, 1.0, listed).effects
+            meters
+                .read_bus(bus, None, 1.0, listed, (false, false))
+                .effects
         };
         let loads = |effects: &[EffectId]| -> Vec<f32> {
             on_it(effects).iter().map(|effect| effect.load).collect()
@@ -677,6 +703,7 @@ mod tests {
             None,
             1.0,
             vec![(custom, EffectKind::Custom, true)],
+            (false, false),
         );
         assert_eq!(other.effects[0].load, 0.0);
         let mut costs = [EffectCost::default(); MAX_BUS_EFFECTS];
@@ -727,6 +754,8 @@ mod tests {
                 voices: counts.0,
                 heard: counts.1,
                 peak,
+                paused: false,
+                waits: false,
             }
         };
         Profile {
@@ -822,6 +851,23 @@ mod tests {
         ];
         assert_eq!(lines, expected);
         assert!(printed.ends_with('\n'));
+    }
+
+    #[test]
+    fn a_profile_says_which_buses_are_on_pause_and_which_buses_wait() {
+        let mut held = profile();
+        // World is on pause, and footsteps plays into world.
+        (held.buses[3].paused, held.buses[3].waits) = (true, true);
+        held.buses[1].waits = true;
+        let (before, printed) = (profile().to_string(), held.to_string());
+        for (before, line) in before.lines().zip(printed.lines()) {
+            let added = match line.split_whitespace().next() {
+                Some("world") => "  on pause",
+                Some("footsteps") => "  waits",
+                _ => "",
+            };
+            assert_eq!(line, format!("{before}{added}"));
+        }
     }
 
     #[test]

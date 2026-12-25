@@ -151,7 +151,7 @@ fn it_keeps_what_it_watches_in_a_file_and_says_what_that_comes_to() {
     // Each profile is in the file as soon as the profile arrives.
     let so_far = std::fs::read_to_string(&kept).unwrap();
     assert!(
-        so_far.starts_with("arioso-profile-capture 1\nat "),
+        so_far.starts_with("arioso-profile-capture 2\nat "),
         "{so_far}"
     );
     assert!(so_far.matches("\nprofile ").count() >= 3);

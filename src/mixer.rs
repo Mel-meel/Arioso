@@ -1134,6 +1134,20 @@ impl MixerControl {
         self.paused.contains(&bus)
     }
 
+    /// Whether `bus` waits: it was put on pause itself, or it plays through a bus that was put on pause.
+    /// `outputs` gives the bus that each bus plays into.
+    fn bus_waits(&self, bus: BusId, outputs: &HashMap<BusId, Option<BusId>>) -> bool {
+        // The buses never play into each other in a circle, so this ends at the master.
+        let mut next = Some(bus);
+        while let Some(bus) = next {
+            if self.is_bus_paused(bus) {
+                return true;
+            }
+            next = outputs.get(&bus).copied().flatten();
+        }
+        false
+    }
+
     /// Limits how many of the voices that play into `bus`, directly or through other buses, are heard at the same time.
     /// With `None`, all of these voices can be heard.
     /// If the bus no longer exists, nothing is set.
@@ -1764,13 +1778,16 @@ impl MixerControl {
         self.collect();
         let mut profile = self.meters.read();
         profile.pending_commands = self.pending_command_count();
-        for (id, output) in self.buses.all() {
+        let buses = self.buses.all();
+        let outputs: HashMap<BusId, Option<BusId>> = buses.iter().copied().collect();
+        for (id, output) in buses {
             let gain = self.bus_gains.get(&id).copied().unwrap_or(1.0)
                 * self.parameters.factor(Target::BusGain(id));
             let effects = self.effects.on(id.slot());
+            let held = (self.is_bus_paused(id), self.bus_waits(id, &outputs));
             profile
                 .buses
-                .push(self.meters.read_bus(id, output, gain, effects));
+                .push(self.meters.read_bus(id, output, gain, effects, held));
         }
         let mut playing: HashMap<EventId, usize> = HashMap::new();
         for instance in self.instances.values() {

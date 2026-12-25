@@ -1367,7 +1367,7 @@ impl AudioEngine {
     }
 
     /// Serves the profile of the engine as [`AudioEngine::serve_profile`] does, and also accepts tuning.
-    /// Any client that connects and asks for tuning (see [`Tuner`]; the studio does this) can change these things while the game plays: the gain of a bus, whether an effect is on, the settings of an effect, and the value of a parameter.
+    /// Any client that connects and asks for tuning (see [`Tuner`]; the studio does this) can change these things while the game plays: the gain of a bus, whether a bus is on pause, whether an effect is on, the settings of an effect, and the value of a parameter.
     /// This function is for a build that the people who make the game use to tune the game, and for no other build.
     ///
     /// ```no_run

@@ -27,11 +27,15 @@ use crate::effect::{EffectId, EffectKind};
 use crate::event::EventId;
 use crate::parameter::ParameterId;
 use crate::profile::{Profile, bus_label, decibels, tree_of};
-use crate::remote::{decode, encode, read_line};
+use crate::remote::{Form, decode, encode, read_line};
 
 /// The first line of a capture.
 /// This line says what the file is, and which version of it.
-const CAPTURE: &str = "arioso-profile-capture 1";
+const CAPTURE: &str = "arioso-profile-capture 2";
+
+/// The first line of a capture that was written by version 0.0.3 or earlier.
+/// Such a capture is still read.
+const FIRST_CAPTURE: &str = "arioso-profile-capture 1";
 
 /// The profiles that an engine gave one after another, each with the time when it came.
 /// The history keeps a set number of the last profiles, and the oldest profile leaves to make room for the newest profile.
@@ -129,10 +133,13 @@ impl ProfileHistory {
     /// Reads a capture, and keeps the last `capacity` profiles that the capture holds.
     /// Returns an error if the input is not a capture, or if what is in it is not profiles.
     /// A capture that stops in the middle of a profile is read up to the last profile that is whole.
+    /// A capture that an earlier version of this crate wrote is read too.
     pub fn read_from(mut input: impl BufRead, capacity: usize) -> io::Result<Self> {
-        if read_line(&mut input)? != CAPTURE {
-            return Err(not_a_capture("it does not start as one"));
-        }
+        let form = match read_line(&mut input)?.as_str() {
+            CAPTURE => Form::Current,
+            FIRST_CAPTURE => Form::First,
+            _ => return Err(not_a_capture("it does not start as one")),
+        };
         let mut history = Self::new(capacity);
         loop {
             let at = match read_line(&mut input) {
@@ -146,7 +153,7 @@ impl ProfileHistory {
                 .and_then(|seconds| seconds.parse().ok())
                 .filter(|seconds: &f64| seconds.is_finite())
                 .ok_or_else(|| not_a_capture("a profile with no time it came at"))?;
-            match decode(|| read_line(&mut input)) {
+            match decode(form, || read_line(&mut input)) {
                 Ok(profile) => history.push(seconds, profile),
                 // The capture was cut short, so what came before is the capture.
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -580,6 +587,8 @@ mod tests {
             voices: counts.0,
             heard: counts.1,
             peak,
+            paused: slot == 1,
+            waits: slot == 1,
         }
     }
 
@@ -837,7 +846,7 @@ mod tests {
         let kept = history();
         let mut file = Vec::new();
         kept.write_to(&mut file).unwrap();
-        assert!(file.starts_with(b"arioso-profile-capture 1\nat 10\nprofile 1 48000 "));
+        assert!(file.starts_with(b"arioso-profile-capture 2\nat 10\nprofile 1 48000 "));
         assert_eq!(read(&file, 10).unwrap(), kept);
         // When the capture is read into a shorter history, the history holds the last part of the capture.
         let last = read(&file, 2).unwrap();
@@ -870,13 +879,13 @@ mod tests {
                 .record(never, &profile(0.5, 0.5, 1, 1))
                 .unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(file, b"arioso-profile-capture 1\n");
+            assert_eq!(file, b"arioso-profile-capture 2\n");
         }
 
         // A history that holds nothing gives a capture that holds nothing.
         let mut file = Vec::new();
         ProfileHistory::new(4).write_to(&mut file).unwrap();
-        assert_eq!(file, b"arioso-profile-capture 1\n");
+        assert_eq!(file, b"arioso-profile-capture 2\n");
         assert!(read(&file, 4).unwrap().is_empty());
     }
 
@@ -896,7 +905,7 @@ mod tests {
         }
         assert_eq!(*ends.last().unwrap(), file.len());
 
-        let header = b"arioso-profile-capture 1\n".len();
+        let header = b"arioso-profile-capture 2\n".len();
         for length in 0..=file.len() {
             let cut = read(&file[..length], 10);
             if length < header {
@@ -916,6 +925,22 @@ mod tests {
                 assert_eq!((at, profile), (*kept_at, kept), "cut at {length}");
             }
         }
+    }
+
+    #[test]
+    fn a_capture_of_an_earlier_version_is_still_read() {
+        let body = "at 1.5\nprofile 1 48000 512 9 0.5 0.75 3 2 1 0 1 0 0\nbus 0 0 - - 1 0 3 2 0.5 0.25 1 world\n";
+        let old = read(format!("{FIRST_CAPTURE}\n{body}").as_bytes(), 10).unwrap();
+        let bus = &old.latest().unwrap().buses[0];
+        assert_eq!(bus.name.as_deref(), Some("world"));
+        assert_eq!((bus.paused, bus.waits), (false, false));
+        // When this history is written again, it is written as captures are written now, and it holds the same things.
+        let mut again = Vec::new();
+        old.write_to(&mut again).unwrap();
+        assert!(again.starts_with(CAPTURE.as_bytes()));
+        assert_eq!(read(&again, 10).unwrap(), old);
+        // The same lines are not a capture of the version of now.
+        assert!(read(format!("{CAPTURE}\n{body}").as_bytes(), 10).is_err());
     }
 
     #[test]
@@ -939,7 +964,7 @@ mod tests {
         );
         // The file is something else, or another version of a capture.
         invalid(b"profile 1 48000 512 9 0.5 0.75 3 2 1 0 0 0 0\n");
-        invalid(b"arioso-profile-capture 2\nat 1.5\n");
+        invalid(b"arioso-profile-capture 3\nat 1.5\n");
         invalid(b"arioso-profile 1\n");
         invalid(b"\n");
         // A profile with no time, or with a time that is not a real time.
