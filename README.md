@@ -357,6 +357,8 @@ cargo run --release --example crowd
 cargo run --release --example burst
 # Events and a parameter: footsteps and a hum that go under water and come back:
 cargo run --release --example dive
+# Music with an introduction and a loop: a pause, another place, and a dialogue whose lines follow each other:
+cargo run --release --example music
 # Two motors, one on the left and one on the right, each with its own motor speed (revs):
 cargo run --release --example revs
 # A car that drives past, with the Doppler effect and without the Doppler effect:
